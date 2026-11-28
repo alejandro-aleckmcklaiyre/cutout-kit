@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client'
 import { ClerkProvider, useClerk, useUser } from '@clerk/react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { PointerEvent as CanvasPointerEvent } from 'react'
+import type { CSSProperties, PointerEvent as CanvasPointerEvent } from 'react'
 import { ArrowCounterClockwise, DownloadSimple, ImageSquare, Scissors, Stack, UploadSimple } from '@phosphor-icons/react'
 import { context, defaults, paperLayout, render, type Edge, type Settings } from './paper'
 import { applyMask, drawOutline, makeMask, paintMask, type Brush, type Point } from './mask'
@@ -10,6 +10,8 @@ import { paletteKeys, paletteLabels, printDefaults, printLabels, type Palette, t
 import { AuthDialog, LibraryDialog, SaveDialog } from './LibraryDialogs'
 import { canvasPng, claimGuestExport, currentProfile, downloadFile, guestExports, guestLimit, saveProject,
   sessionKey, type Project, type ProjectDetails, type ProjectEdit } from './library'
+import { CropFrame } from './CropFrame'
+import { cropImage, cropRect, cropRatios, imageOffset, repositionImage, type Crop, type CropRatio } from './crop'
 import './style.css'
 
 const controls: [keyof Settings, string][] = [
@@ -94,6 +96,21 @@ function imagePoint(event: CanvasPointerEvent<HTMLCanvasElement>, source: HTMLCa
   }
 }
 
+type EditSnapshot = { crop: Crop; edge: Edge; look: PrintLook; settings: Settings; printSettings: PrintSettings; grain: boolean; mask: HTMLCanvasElement | null }
+
+function fittedRect(canvas: HTMLCanvasElement) {
+  const box = canvas.getBoundingClientRect()
+  const scale = Math.min(box.width / canvas.width, box.height / canvas.height)
+  const width = canvas.width * scale, height = canvas.height * scale
+  return { x: box.left + (box.width - width) / 2, y: box.top + (box.height - height) / 2, width, height }
+}
+
+function renderOutput(canvas: HTMLCanvasElement, image: HTMLCanvasElement, original: HTMLCanvasElement,
+  edge: Edge, settings: Settings, grain: boolean, crop: Crop, print?: { look: PrintLook; settings: PrintSettings }) {
+  render(canvas, image, edge, settings, grain, original, print)
+  return cropImage(canvas, crop)
+}
+
 type HostedAuth = {
   ready: boolean
   profile: Pick<Profile, 'id' | 'email'> | null
@@ -101,7 +118,17 @@ type HostedAuth = {
   signOut: () => Promise<unknown>
 }
 
+const originalCrop: Crop = { ratio: 'Original', x: 50, y: 50 }
+
 function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
+  const [page, setPage] = useState<'home' | 'editor' | 'dashboard'>('home')
+  const [zoom, setZoom] = useState(100)
+  const [panelWidth, setPanelWidth] = useState(340)
+  const panelDrag = useRef<{ id: number; x: number; width: number } | null>(null)
+  const editor = useRef<HTMLElement>(null)
+  const [crop, setCrop] = useState<Crop>(originalCrop)
+  const [draftCrop, setDraftCrop] = useState<Crop>()
+  const cropping = draftCrop !== undefined
   const [source, setSource] = useState<Source>()
   const [localProfile, setProfile] = useState<Profile | null>(null)
   const profile = hostedAuth ? hostedAuth.profile : localProfile
@@ -120,6 +147,8 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   const [background, setBackground] = useState<Background>('Checkerboard')
   const [busy, setBusy] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const saveLock = useRef(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState(false)
   const [tool, setTool] = useState<Tool | null>(null)
@@ -128,11 +157,25 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   const [maskRevision, setMaskRevision] = useState(0)
   const input = useRef<HTMLInputElement>(null)
   const preview = useRef<HTMLCanvasElement>(null)
+  const previewBuffer = useRef<HTMLCanvasElement>(null)
+  const stage = useRef<HTMLDivElement>(null)
+  const zoomTarget = useRef<{ x: number; y: number; u: number; v: number } | null>(null)
+  const pan = useRef<{ id: number; x: number; y: number; left: number; top: number } | null>(null)
+  const spaceHeld = useRef(false)
+  const [panReady, setPanReady] = useState(false)
+  const [panning, setPanning] = useState(false)
+  const history = useRef<{ source?: Source; items: EditSnapshot[]; index: number }>({ items: [], index: 0 })
+  const [, refreshHistory] = useState(0)
+  const [editFinished, finishEdit] = useState(0)
+  const sliderPointer = useRef(false)
   const request = useRef(0)
   const exportLock = useRef(false)
   const mask = useRef<HTMLCanvasElement | null>(null)
   const maskedPreview = useRef<{ source: Source; revision: number; image: HTMLCanvasElement } | null>(null)
   const stroke = useRef<{ tool: Brush; pointerId: number; point: Point } | null>(null)
+  const offset = source && draftCrop ? imageOffset(source.canvas.width, source.canvas.height, draftCrop) : { x: 0, y: 0 }
+  const outputFrame = source && cropRect(source.canvas.width, source.canvas.height, draftCrop ?? crop)
+  const openedProject = activeProject?.owner === profile?.id ? activeProject : undefined
   const hasMask = maskRevision > 0
   const canUseEdge = Boolean(source && (source.transparent || hasMask))
   const edge = canUseEdge ? selectedEdge : 'none'
@@ -149,28 +192,233 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   }, [])
 
   useLayoutEffect(() => {
-    if (!source || !preview.current) return
-    const frame = requestAnimationFrame(() => {
-      if (!preview.current) return
-      try {
-        const original = showOriginal || tool === 'Outline'
-        let image = source.preview
-        if (!original && mask.current) {
+    if (!source || stroke.current || sliderPointer.current) return
+    const snapshot = { crop, edge: selectedEdge, look, settings, printSettings, grain, mask: mask.current }
+    const track = history.current
+    if (track.source !== source) {
+      history.current = { source, items: [snapshot], index: 0 }
+    } else {
+      const current = track.items[track.index]
+      if (current && current.crop === crop && current.edge === selectedEdge && current.look === look &&
+          current.settings === settings && current.printSettings === printSettings && current.grain === grain && current.mask === mask.current) return
+      const items = [...track.items.slice(0, track.index + 1), snapshot].slice(-30)
+      let bytes = 0
+      const masks = new Set<HTMLCanvasElement>()
+      let start = items.length - 1
+      for (; start >= 0; start--) {
+        const canvas = items[start].mask
+        if (canvas && !masks.has(canvas)) {
+          bytes += canvas.width * canvas.height * 4
+          masks.add(canvas)
+        }
+        if (bytes > 96 * 1024 * 1024 && start < items.length - 2) break
+      }
+      track.items = items.slice(start + 1)
+      track.index = track.items.length - 1
+    }
+    refreshHistory((value) => value + 1)
+  }, [source, crop, selectedEdge, look, settings, printSettings, grain, maskRevision, editFinished])
+
+  function travelHistory(direction: -1 | 1) {
+    const track = history.current
+    const next = track.index + direction
+    const snapshot = track.items[next]
+    if (!snapshot || cropping || busy || exporting || stroke.current || sliderPointer.current) return
+    track.index = next
+    mask.current = snapshot.mask
+    maskedPreview.current = null
+    setMaskRevision((revision) => snapshot.mask ? revision + 1 : 0)
+    setCrop(snapshot.crop)
+    setEdge(snapshot.edge)
+    setLook(snapshot.look)
+    setSettings(snapshot.settings)
+    setPrintSettings(snapshot.printSettings)
+    setGrain(snapshot.grain)
+    setShowOriginal(false)
+    refreshHistory((value) => value + 1)
+  }
+
+  useLayoutEffect(() => {
+    if (page !== 'editor' || !source || !preview.current) return
+    const original = showOriginal || tool === 'Outline'
+    const visibleCrop = cropping || tool ? originalCrop : crop
+    const visibleEdge = original ? 'none' : edge
+    const visibleGrain = grain && !original
+    const print = original ? undefined : { look, settings: printSettings }
+    const renderPreview = (fullQuality: boolean) => {
+      const display = preview.current
+      if (!display) return
+      let image = fullQuality ? source.canvas : source.preview
+      if (!original && mask.current) {
+        if (fullQuality) {
+          image = applyMask(source.canvas, mask.current)
+        } else {
           if (maskedPreview.current?.source !== source || maskedPreview.current.revision !== maskRevision) {
             maskedPreview.current = { source, revision: maskRevision, image: applyMask(source.preview, mask.current) }
           }
           image = maskedPreview.current.image
         }
-        render(preview.current, image, original ? 'none' : edge, settings, grain && !original, source.canvas,
-          original ? undefined : { look, settings: printSettings })
-        if (tool === 'Outline') drawOutline(preview.current, outline, source.canvas)
+      }
+      const buffer = (previewBuffer.current ??= document.createElement('canvas'))
+      const result = renderOutput(buffer, image, source.canvas, visibleEdge, settings, visibleGrain, visibleCrop, print)
+      display.width = result.width
+      display.height = result.height
+      context(display).drawImage(result, 0, 0)
+      if (tool === 'Outline') drawOutline(display, outline, source.canvas)
+    }
+
+    const frame = requestAnimationFrame(() => {
+      try {
+        renderPreview(false)
       } catch {
         setError(true)
         setMessage('The preview could not be rendered. Try a smaller image.')
       }
     })
-    return () => cancelAnimationFrame(frame)
-  }, [source, edge, grain, look, printSettings, showOriginal, settings, tool, outline, maskRevision])
+    const detail = source.preview !== source.canvas && !tool && !sliderPointer.current
+      ? window.setTimeout(() => {
+          try {
+            renderPreview(true)
+          } catch {
+            setError(true)
+            setMessage('The full-resolution preview could not be rendered. The reduced preview is still available.')
+          }
+        }, 220)
+      : undefined
+    return () => {
+      cancelAnimationFrame(frame)
+      window.clearTimeout(detail)
+    }
+  }, [page, cropping, crop, source, edge, grain, look, printSettings, showOriginal, settings, tool, outline, maskRevision, editFinished])
+
+  useLayoutEffect(() => {
+    const viewport = stage.current
+    const target = zoomTarget.current
+    zoomTarget.current = null
+    if (viewport && target && preview.current) {
+      const image = fittedRect(preview.current)
+      viewport.scrollLeft += image.x + image.width * target.u - target.x
+      viewport.scrollTop += image.y + image.height * target.v - target.y
+    } else if (viewport) {
+      viewport.scrollLeft = (viewport.scrollWidth - viewport.clientWidth) / 2
+      viewport.scrollTop = (viewport.scrollHeight - viewport.clientHeight) / 2
+    }
+  }, [zoom, page, source])
+
+  useEffect(() => {
+    const viewport = stage.current
+    if (page !== 'editor' || !source || !viewport) return
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey || !event.deltaY) return
+      event.preventDefault()
+      const next = Math.max(100, Math.min(300, zoom + (event.deltaY < 0 ? 25 : -25)))
+      if (next === zoom) return
+      const canvas = preview.current
+      if (!canvas) return
+      const image = fittedRect(canvas)
+      zoomTarget.current = { x: event.clientX, y: event.clientY,
+        u: (event.clientX - image.x) / image.width, v: (event.clientY - image.y) / image.height }
+      setZoom(next)
+    }
+    viewport.addEventListener('wheel', onWheel, { passive: false })
+    return () => viewport.removeEventListener('wheel', onWheel)
+  }, [page, source, zoom])
+
+  useEffect(() => {
+    if (!draftCrop || page !== 'editor' || dialog) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setDraftCrop(undefined)
+      } else if (event.key === 'Enter' && !(event.target instanceof HTMLElement &&
+          event.target.closest('input, select, button, textarea, summary'))) {
+        event.preventDefault()
+        setCrop(draftCrop)
+        setDraftCrop(undefined)
+        setZoom(100)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [draftCrop, page, dialog])
+
+  useEffect(() => {
+    const release = () => {
+      if (sliderPointer.current) {
+        sliderPointer.current = false
+        finishEdit((value) => value + 1)
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (page !== 'editor' || dialog || !source || event.defaultPrevented) return
+      const target = event.target
+      if (target instanceof HTMLElement && (target.isContentEditable ||
+          target.closest('textarea, select, input:not([type=range])'))) return
+      if (event.code === 'Space' && zoom > 100 && (stage.current?.matches(':hover') || !(target instanceof HTMLElement && target.closest('button, input, summary')))) {
+        event.preventDefault()
+        spaceHeld.current = true
+        setPanReady(true)
+      }
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+      const key = event.key.toLowerCase()
+      if (key !== 'z' && key !== 'y') return
+      event.preventDefault()
+      travelHistory(key === 'y' || event.shiftKey ? 1 : -1)
+    }
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === 'Space') {
+        spaceHeld.current = false
+        setPanReady(false)
+      }
+    }
+    const onBlur = () => {
+      spaceHeld.current = false
+      setPanReady(false)
+      release()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('pointerup', release)
+    window.addEventListener('pointercancel', release)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('pointerup', release)
+      window.removeEventListener('pointercancel', release)
+      window.removeEventListener('blur', onBlur)
+    }
+  })
+
+  function resizePanel(width: number) {
+    const limit = Math.min(520, (editor.current?.clientWidth ?? 1200) * 0.44)
+    setPanelWidth(Math.round(Math.max(280, Math.min(limit, width))))
+  }
+
+  function startPan(event: CanvasPointerEvent<HTMLDivElement>) {
+    if (zoom === 100 || event.button !== 0 || !event.isPrimary ||
+        (!spaceHeld.current && (tool || cropping))) return
+    event.preventDefault()
+    event.stopPropagation()
+    const stage = event.currentTarget
+    stage.setPointerCapture(event.pointerId)
+    pan.current = { id: event.pointerId, x: event.clientX, y: event.clientY, left: stage.scrollLeft, top: stage.scrollTop }
+    setPanning(true)
+  }
+
+  function movePan(event: CanvasPointerEvent<HTMLDivElement>) {
+    const active = pan.current
+    if (active?.id !== event.pointerId) return
+    event.stopPropagation()
+    event.currentTarget.scrollLeft = active.left + active.x - event.clientX
+    event.currentTarget.scrollTop = active.top + active.y - event.clientY
+  }
+
+  function stopPan(event: CanvasPointerEvent<HTMLDivElement>) {
+    if (pan.current?.id !== event.pointerId) return
+    pan.current = null
+    setPanning(false)
+  }
 
   function chooseTool(next: Tool | null) {
     stroke.current = null
@@ -195,7 +443,13 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
       return
     }
     event.currentTarget.setPointerCapture(event.pointerId)
-    const current = mask.current ??= makeMask(source.canvas)
+    const current = makeMask(source.canvas)
+    if (mask.current) {
+      const ctx = context(current)
+      ctx.clearRect(0, 0, current.width, current.height)
+      ctx.drawImage(mask.current, 0, 0)
+    }
+    mask.current = current
     stroke.current = { tool, pointerId: event.pointerId, point }
     paintMask(current, tool, brushSize, point, point)
     setMaskRevision((revision) => revision + 1)
@@ -215,7 +469,9 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   }
 
   function stopMark(event: CanvasPointerEvent<HTMLCanvasElement>) {
-    if (stroke.current?.pointerId === event.pointerId) stroke.current = null
+    if (stroke.current?.pointerId !== event.pointerId) return
+    stroke.current = null
+    finishEdit((value) => value + 1)
   }
 
   function openEdit(nextSource: Source, nextMask: HTMLCanvasElement | null, edit?: ProjectEdit) {
@@ -231,7 +487,11 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
     setGrain(edit?.grain ?? false)
     setSettings(edit?.settings ?? defaults)
     setAdjust(false)
+    setZoom(100)
+    setCrop(edit?.crop ?? originalCrop)
+    setDraftCrop(undefined)
     setSource(nextSource)
+    setPage('editor')
   }
 
   async function openSavedProject(project: Project) {
@@ -243,24 +503,46 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
     setDialog(undefined)
   }
 
-  async function saveCurrentProject(details: ProjectDetails) {
-    if (!source || !profile) return
-    const edit = {
-      original: source.original, fileName: source.name, mask: mask.current ? await canvasPng(mask.current) : null,
-      edge, look, grain, settings, printSettings, brushSize,
+  async function saveCurrentProject(details: ProjectDetails, projectId?: string) {
+    if (!source || !profile || saveLock.current) return
+    saveLock.current = true
+    setSaving(true)
+    try {
+      const thumbnail = document.createElement('canvas')
+      render(thumbnail, applyMask(source.preview, mask.current), edge, settings, grain, source.canvas, { look, settings: printSettings })
+      const edit = {
+        crop, thumbnail: await canvasPng(cropImage(thumbnail, crop)),
+        original: source.original, fileName: source.name, mask: mask.current ? await canvasPng(mask.current) : null,
+        edge, look, grain, settings, printSettings, brushSize,
+      }
+      const project = await saveProject(profile.id, details, edit, projectId)
+      setActiveProject(project)
+      setDialog(undefined)
+      setError(false)
+      setMessage(projectId ? 'Project changes saved.' : 'Project saved in this browser.')
+    } finally {
+      saveLock.current = false
+      setSaving(false)
     }
-    const project = await saveProject(profile.id, details, edit, activeProject?.owner === profile.id ? activeProject.id : undefined)
-    setActiveProject(project)
-    setDialog(undefined)
-    setError(false)
-    setMessage('Project saved in this browser.')
+  }
+
+  function saveChanges() {
+    if (!openedProject) return
+    void saveCurrentProject({ name: openedProject.name, collection: openedProject.collection }, openedProject.id).catch(() => {
+      setError(true)
+      setMessage('Could not save project changes. Try again.')
+    })
   }
 
   async function restoreProject(backup: ProjectEdit & ProjectDetails) {
     if (!profile) return
-    await decodeProject(backup)
+    const decoded = await decodeProject(backup)
     const { name, collection, ...edit } = backup
-    await saveProject(profile.id, { name, collection }, edit)
+    const thumbnail = document.createElement('canvas')
+    render(thumbnail, applyMask(decoded.source.preview, decoded.mask), edit.edge, edit.settings, edit.grain,
+      decoded.source.canvas, { look: edit.look, settings: edit.printSettings })
+    const image = edit.crop ? cropImage(thumbnail, edit.crop) : thumbnail
+    await saveProject(profile.id, { name, collection }, { ...edit, thumbnail: await canvasPng(image) })
   }
 
   async function importImage(file?: File) {
@@ -316,7 +598,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   }
 
   async function exportPng() {
-    if (!source || busy || exporting || !sessionReady || exportLock.current) return
+    if (!source || cropping || busy || exporting || !sessionReady || exportLock.current) return
     exportLock.current = true
     setExporting(true)
     setMessage('')
@@ -333,8 +615,9 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
         }
       }
       const output = document.createElement('canvas')
-      render(output, applyMask(source.canvas, mask.current), edge, settings, grain, source.canvas, { look, settings: printSettings })
-      const blob = await canvasPng(output)
+      const result = renderOutput(output, applyMask(source.canvas, mask.current), source.canvas,
+        edge, settings, grain, crop, { look, settings: printSettings })
+      const blob = await canvasPng(result)
       const name = source.name.replace(/\.[^.]+$/, '') || 'image'
       const printSuffix = look === 'original' ? '' : `-${look}`
       const edgeSuffix = edge === 'cutout' ? '-paper-cutout' : edge === 'torn' ? '-torn-paper-edge' : ''
@@ -360,20 +643,27 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   }
 
   return (
-    <div className="app" onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
+    <div className="app" onPointerDownCapture={(event) => {
+      if (!cropping && event.target instanceof HTMLInputElement && event.target.type === 'range') sliderPointer.current = true
+    }} onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
       event.preventDefault()
-      if (!exporting && !dialog) void importImage(event.dataTransfer.files[0])
+      if (!exporting && !saving && !dialog) void importImage(event.dataTransfer.files[0])
     }}>
       <input hidden type="file" ref={input} accept="image/png,image/jpeg,image/webp" onChange={(event) => {
         void importImage(event.currentTarget.files?.[0])
         event.currentTarget.value = ''
       }} />
       <header className="top">
-        <div className="brand"><span className="brand-icon"><Scissors size={22} weight="bold" /></span><h1>Cutout Kit</h1></div>
+        <button className="brand brand-link" onClick={() => setPage('home')}><span className="brand-icon"><Scissors size={22} weight="bold" /></span><strong>Cutout Kit</strong></button>
         <div className="actions">
+          {page === 'home' && <button className="secondary" onClick={() => setPage('editor')}>Open editor</button>}
           {profile ? <>
-            <button className="secondary" disabled={busy || exporting} onClick={() => setDialog('library')}>Library</button>
-            <button className="secondary" disabled={!source || busy || exporting} onClick={() => setDialog('save')}>Save project</button>
+            {page !== 'dashboard' && <button className="secondary" disabled={busy || exporting || saving} onClick={() => page === 'editor' ? setDialog('library') : setPage('dashboard')}>Library</button>}
+            {page === 'editor' && <button className="secondary" onClick={() => setPage('dashboard')}>Dashboard</button>}
+            {page === 'editor' && <>
+              {openedProject && <button className="secondary save-changes" disabled={!source || cropping || busy || exporting || saving} onClick={saveChanges}>{saving ? 'Saving…' : 'Save changes'}</button>}
+              <button className="secondary" disabled={!source || cropping || busy || exporting || saving} onClick={() => setDialog('save')}>{openedProject ? 'Save a copy' : 'Save project'}</button>
+            </>}
             <button className="secondary" disabled={busy || exporting} title={profile.email} onClick={() => {
               if (hostedAuth) {
                 void hostedAuth.signOut().catch(() => {
@@ -390,14 +680,41 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
             {sessionReady && <span className="guest-count">{Math.max(0, guestLimit - guestCount)} guest exports left</span>}
             <button className="secondary" disabled={!sessionReady || exporting} onClick={() => hostedAuth ? hostedAuth.signIn() : setDialog('auth')}>Sign in</button>
           </>}
-          <button className="secondary" disabled={exporting} onClick={() => input.current?.click()}><UploadSimple size={17} /> Import image</button>
-          <button className="primary" disabled={!source || busy || exporting || !sessionReady} onClick={() => void exportPng()}><DownloadSimple size={18} /> {exporting ? 'Preparing PNG…' : 'Download PNG'}</button>
+          {page === 'editor' && <><button className="secondary" disabled={exporting || saving} onClick={() => input.current?.click()}><UploadSimple size={17} /> Import image</button>
+          <button className="primary" disabled={!source || cropping || busy || exporting || !sessionReady} onClick={() => void exportPng()}><DownloadSimple size={18} /> {exporting ? 'Preparing PNG…' : 'Download PNG'}</button></>}
         </div>
       </header>
-      <main className="editor">
+      {page === 'home' && <main className="landing">
+        <div className="landing-copy">
+          <h1>Make the cut.<br />Make it yours.</h1>
+          <p>Turn any photo into a paper cutout, a newsprint clipping, or a two-tone print. Export a transparent PNG for your next video.</p>
+          <button className="primary" onClick={() => setPage('editor')}>Start editing <span aria-hidden="true">↗</span></button>
+        </div>
+        <div className="landing-art" aria-hidden="true">
+          <div className="landing-sheet landing-sheet-back" />
+          <div className="landing-sheet landing-sheet-front"><span /><span /><span /></div>
+        </div>
+      </main>}
+      {page === 'dashboard' && <main className="dashboard">
+        <div className="dashboard-heading"><div><h1>Project library</h1><p>Saved in this browser</p></div>
+          <button className="primary" onClick={() => setPage('editor')}>Back to editor</button></div>
+        {profile ? <LibraryDialog inline owner={profile.id} close={() => setPage('editor')} open={openSavedProject} restore={restoreProject}
+          detailsChanged={(id, details) => setActiveProject((project) => project?.id === id ? { ...project, ...details } : project)} /> :
+          <p>Sign in to open your saved projects.</p>}
+      </main>}
+      {page === 'editor' && <main ref={editor} className="editor" style={{ '--tools-width': `${panelWidth}px` } as CSSProperties}>
         <section className="preview" aria-label="Image preview">
           <div className="toolbar">
             <span className="filename"><ImageSquare size={17} /> <span>{source?.name ?? 'Untitled image'}</span></span>
+            {source && <div className="segmented zoom-controls" aria-label="Preview zoom">
+              <button aria-label="Zoom out" disabled={zoom <= 100} onClick={() => setZoom(zoom - 25)}>−</button>
+              <button title="Reset zoom" onClick={() => setZoom(100)}>{zoom}%</button>
+              <button aria-label="Zoom in" disabled={zoom >= 300} onClick={() => setZoom(zoom + 25)}>+</button>
+            </div>}
+            <div className="segmented history-controls" aria-label="Edit history">
+              <button title="Undo (Ctrl+Z)" disabled={cropping || busy || exporting || history.current.index === 0} onClick={() => travelHistory(-1)}>Undo</button>
+              <button title="Redo (Ctrl+Shift+Z or Ctrl+Y)" disabled={cropping || busy || exporting || history.current.index >= history.current.items.length - 1} onClick={() => travelHistory(1)}>Redo</button>
+            </div>
             <div className="segmented" aria-label="Preview mode">
               <button disabled={!source} aria-pressed={showOriginal || tool === 'Outline' || (!hasEffect && !hasMask)} onClick={() => {
                 chooseTool(null)
@@ -408,9 +725,14 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
               </button>
             </div>
           </div>
-          <div className={`stage ${background.toLowerCase()}`}>
-            {source ? <canvas ref={preview} tabIndex={tool === 'Outline' ? 0 : undefined} role="img"
-              style={{ width: '100%', height: '100%', maxWidth: source.canvas.width, maxHeight: source.canvas.height }}
+          <div ref={stage} className={`stage ${background.toLowerCase()} ${source ? 'zoom-stage' : ''} ${panning ? 'panning' : zoom > 100 && (panReady || (!tool && !cropping)) ? 'can-pan' : ''}`}
+            onPointerDownCapture={startPan} onPointerMoveCapture={movePan}
+            onPointerUpCapture={stopPan} onPointerCancelCapture={stopPan} onLostPointerCapture={stopPan}>
+            {source ? <div className="zoom-surface" style={{ width: `${zoom}%`, height: `${zoom}%` }}><div className="crop-image-layer" style={{
+                clipPath: cropping ? `inset(max(0px, calc((100cqh - 100cqw * ${source.canvas.height / source.canvas.width}) / 2)) max(0px, calc((100cqw - 100cqh * ${source.canvas.width / source.canvas.height}) / 2)))` : undefined,
+              }}><canvas ref={preview} tabIndex={tool === 'Outline' ? 0 : undefined} role="img"
+              style={{ width: '100%', height: '100%', maxWidth: 'none', maxHeight: 'none',
+                translate: [offset.x, offset.y].map((value) => `calc(${Math.sign(value)} * min(${Math.abs(value) * 100 / source.canvas.width}cqw, ${Math.abs(value) * 100 / source.canvas.height}cqh))`).join(' ') }}
               className={tool ? 'mask-canvas' : undefined}
               aria-label={tool === 'Outline' ? 'Image outline editor' : showOriginal ? 'Original image preview' :
                 look !== 'original' ? printLabels[look] + ' preview' : hasEdge ? edgeLabels[edge] + ' preview' :
@@ -423,7 +745,9 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
                 if (tool !== 'Outline') return
                 if (event.key === 'Enter') applyOutline()
                 if (event.key === 'Escape') chooseTool(null)
-              }} /> :
+              }} /></div>
+              {draftCrop && <CropFrame width={source.canvas.width} height={source.canvas.height} crop={draftCrop} change={setDraftCrop} />}
+              </div> :
               <div className="empty">
                 <div className="empty-icon"><ImageSquare size={40} weight="thin" /></div>
                 <h2>{busy ? 'Opening image…' : 'Drop an image here'}</h2>
@@ -432,7 +756,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
               </div>}
           </div>
           <div className="preview-footer">
-            <span className="dimensions">{source ? `${source.canvas.width} × ${source.canvas.height} px` : 'No image loaded'}</span>
+            <span className="dimensions">{outputFrame ? `${Math.round(outputFrame.width)} × ${Math.round(outputFrame.height)} px` : 'No image loaded'}</span>
             <div className="backgrounds" aria-label="Preview background">
               <span>Background</span>
               {(['Checkerboard', 'Light', 'Dark'] as const).map((value) =>
@@ -442,7 +766,65 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
             </div>
           </div>
         </section>
-        <aside className="panel" aria-label="Effects and adjustments">
+        <div className="panel-divider" role="separator" tabIndex={0} aria-label="Resize tools panel"
+          aria-orientation="vertical" aria-controls="editor-tools" aria-valuemin={280} aria-valuemax={520} aria-valuenow={panelWidth}
+          onPointerDown={(event) => {
+            if (event.button !== 0 || !event.isPrimary) return
+            const panel = document.getElementById('editor-tools')
+            if (!panel) return
+            event.preventDefault()
+            event.currentTarget.focus()
+            event.currentTarget.setPointerCapture(event.pointerId)
+            panelDrag.current = { id: event.pointerId, x: event.clientX, width: panel.offsetWidth }
+          }}
+          onPointerMove={(event) => {
+            const drag = panelDrag.current
+            if (drag?.id === event.pointerId) resizePanel(drag.width + drag.x - event.clientX)
+          }}
+          onLostPointerCapture={() => { panelDrag.current = null }}
+          onDoubleClick={() => resizePanel(340)}
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+            event.preventDefault()
+            if (event.key === 'Home') resizePanel(280)
+            else if (event.key === 'End') resizePanel(520)
+            else resizePanel(panelWidth + (event.key === 'ArrowLeft' ? 20 : -20))
+          }}><span aria-hidden="true" /></div>
+        <aside id="editor-tools" className="panel" aria-label="Effects and adjustments" tabIndex={0}>
+          <section className="mask-panel crop-panel">
+            {!draftCrop ? <button className="secondary" disabled={!source || busy || exporting} onClick={() => {
+              chooseTool(null)
+              setDraftCrop(crop)
+            }}>Crop</button> : <>
+              <h2>Crop</h2>
+              <label>Aspect ratio
+                <select value={draftCrop.ratio} onChange={(event) => setDraftCrop({ ...originalCrop, ratio: event.currentTarget.value as CropRatio })}>
+                  {Object.keys(cropRatios).map((ratio) => <option key={ratio}>{ratio}</option>)}
+                </select>
+              </label>
+              {source && draftCrop.ratio !== 'Original' && <details className="crop-advanced">
+                <summary>Advanced</summary>
+                <div className="controls crop-controls">
+                  {(['x', 'y'] as const).map((axis) => <label key={axis}><span>{axis === 'x' ? 'Horizontal image position' : 'Vertical image position'}</span>
+                    <input type="range" min="-100" max="100" step="any"
+                      value={axis === 'x' ? draftCrop.imageX ?? 0 : draftCrop.imageY ?? 0}
+                      onChange={(event) => {
+                        const w = source.canvas.width, h = source.canvas.height
+                        const current = imageOffset(w, h, draftCrop)
+                        const next = event.currentTarget.valueAsNumber / 100
+                        setDraftCrop(repositionImage(w, h, draftCrop, axis === 'x' ? w * next - current.x : 0, axis === 'y' ? h * next - current.y : 0))
+                      }} />
+                  </label>)}
+                </div>
+              </details>}
+              <div className="crop-actions">
+                <button className="primary" onClick={() => { setCrop(draftCrop); setDraftCrop(undefined); setZoom(100) }}>Done</button>
+                <button className="secondary" onClick={() => setDraftCrop(undefined)}>Cancel</button>
+                <button className="plain" onClick={() => setDraftCrop(originalCrop)}>Reset crop</button>
+              </div>
+            </>}
+          </section>
+          {!cropping && <>
           <section className="mask-panel" aria-label="Background removal">
             <h2><Scissors size={19} /> Background removal</h2>
             <button className="primary" disabled={!source || busy || exporting} onClick={() => void removeBackground()}>
@@ -545,9 +927,10 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
               }} />
             </label>)}
           </div>}
+          </>}
           <p className={error ? 'status error' : 'status'} role={error ? 'alert' : 'status'}>{message || (busy ? 'Opening image…' : '')}</p>
         </aside>
-      </main>
+      </main>}
       {dialog === 'limit' && hostedAuth && !profile && <dialog className="library-dialog" open aria-label="Guest export limit">
         <header><h2>Guest export limit reached</h2><button onClick={() => setDialog(undefined)}>Close</button></header>
         <p>Sign in to keep editing this image and download it.</p>
@@ -557,10 +940,10 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
         setProfile(account)
         setDialog(undefined)
       }} />}
-      {dialog === 'library' && profile && <LibraryDialog owner={profile.id} close={() => setDialog(undefined)} open={openSavedProject} restore={restoreProject}
+      {dialog === 'library' && profile && <LibraryDialog dashboard={() => { setDialog(undefined); setPage('dashboard') }} owner={profile.id} close={() => setDialog(undefined)} open={openSavedProject} restore={restoreProject}
         detailsChanged={(id, details) => setActiveProject((project) => project?.id === id ? { ...project, ...details } : project)} />}
-      {dialog === 'save' && profile && source && <SaveDialog close={() => setDialog(undefined)} save={saveCurrentProject}
-        details={activeProject?.owner === profile.id ? activeProject : { name: source.name.replace(/\.[^.]+$/, '').slice(0, 120), collection: '' }} />}
+      {dialog === 'save' && profile && source && <SaveDialog owner={profile.id} copy={Boolean(openedProject)} close={() => setDialog(undefined)} save={saveCurrentProject}
+        details={openedProject ? { name: `${openedProject.name.slice(0, 115)} copy`, collection: openedProject.collection } : { name: source.name.replace(/\.[^.]+$/, '').slice(0, 120), collection: '' }} />}
     </div>
   )
 }

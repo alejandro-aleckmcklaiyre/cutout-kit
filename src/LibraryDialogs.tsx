@@ -3,10 +3,10 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { downloadBackup, readBackup } from './backup'
 import { listProjects, renameProject, signIn, type Project, type ProjectDetails, type ProjectEdit } from './library'
 
-function Dialog({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
+function Dialog({ title, close, children, className = '' }: { title: string; close: () => void; children: ReactNode; className?: string }) {
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => { dialog.current?.showModal() }, [])
-  return <dialog className="library-dialog" ref={dialog} aria-labelledby="dialog-title"
+  return <dialog className={`library-dialog ${className}`} ref={dialog} aria-labelledby="dialog-title"
     onCancel={(event) => { event.preventDefault(); close() }}>
     <header><h2 id="dialog-title">{title}</h2><button onClick={close}>Close</button></header>
     {children}
@@ -63,13 +63,25 @@ function readDetails(form: HTMLFormElement) {
   return { name, collection: String(data.get('collection')).trim() }
 }
 
-export function SaveDialog({ details, close, save }: {
+export function SaveDialog({ details, close, save, owner, copy }: {
   details: ProjectDetails; close: () => void; save: (details: ProjectDetails) => Promise<void>
+  owner: string; copy: boolean
 }) {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
-  return <Dialog title="Save project" close={() => { if (!busy) close() }}>
-    <form className="library-form" onSubmit={async (event) => {
+  const [projects, setProjects] = useState<Project[]>([])
+  const [collection, setCollection] = useState(details.collection)
+  const collections = [...new Set(projects.map((project) => project.collection).filter(Boolean))]
+  useEffect(() => {
+    const subscription = liveQuery(() => listProjects(owner)).subscribe({
+      next: setProjects,
+      error: () => setMessage('Recent projects could not be loaded. You can still save this project.'),
+    })
+    return () => subscription.unsubscribe()
+  }, [owner])
+
+  return <Dialog title={copy ? 'Save a copy' : 'Save project'} className="save-project-dialog" close={() => { if (!busy) close() }}>
+    <form className="library-form save-project-form" onSubmit={async (event) => {
       event.preventDefault()
       setBusy(true)
       setMessage('')
@@ -77,14 +89,44 @@ export function SaveDialog({ details, close, save }: {
       catch (error) { setMessage(error instanceof Error ? error.message : 'The project could not be saved.') }
       finally { setBusy(false) }
     }}>
-      <DetailsFields details={details} />
-      <button className="primary" type="submit" disabled={busy}>{busy ? 'Saving…' : 'Save in this browser'}</button>
+      <div className="save-project-fields">
+        <label>Asset name<input name="name" required maxLength={120} defaultValue={details.name} /></label>
+        <label><span>Collection <span className="optional-label">Optional</span></span>
+          <input name="collection" maxLength={80} value={collection} onChange={(event) => setCollection(event.currentTarget.value)} list="project-collections" />
+          <datalist id="project-collections">{collections.map((name) => <option key={name} value={name} />)}</datalist>
+        </label>
+      </div>
+      {projects.length > 0 && <section className="save-recents" aria-label="Recent projects">
+        <h3>Recently edited</h3>
+        <ul>{projects.slice(0, 5).map((project) => <li key={project.id}>
+          <ProjectPreview project={project} />
+          <strong title={project.name}>{project.name}</strong>
+          {project.collection && <button type="button" className="collection-chip" aria-pressed={collection === project.collection}
+            title={`Save to ${project.collection}`} onClick={() => setCollection(project.collection)}>{project.collection}</button>}
+        </li>)}</ul>
+      </section>}
+      <div className="save-project-footer">
+        <span>Saved in this browser</span>
+        <button className="primary" type="submit" disabled={busy}>{busy ? 'Saving…' : copy ? 'Save copy' : 'Save project'}</button>
+      </div>
       {message && <p className="status error" role="alert">{message}</p>}
     </form>
   </Dialog>
 }
 
-export function LibraryDialog({ owner, close, open, restore, detailsChanged }: {
+function ProjectPreview({ project }: { project: Project }) {
+  const [url, setUrl] = useState<string>()
+  const image = project.thumbnail ?? project.original
+  useEffect(() => {
+    const next = URL.createObjectURL(image)
+    setUrl(next)
+    return () => URL.revokeObjectURL(next)
+  }, [image])
+  return <div className="project-preview checkerboard">{url && <img src={url} alt="" loading="lazy" />}</div>
+}
+
+export function LibraryDialog({ owner, close, open, restore, detailsChanged, inline, dashboard }: {
+  inline?: boolean; dashboard?: () => void;
   owner: string; close: () => void; open: (project: Project) => Promise<void>;
   restore: (edit: ProjectEdit & ProjectDetails) => Promise<void>;
   detailsChanged: (id: string, details: ProjectDetails) => void
@@ -118,7 +160,8 @@ export function LibraryDialog({ owner, close, open, restore, detailsChanged }: {
     }
   }
 
-  return <Dialog title="Saved in this browser" close={() => { if (!busy) close() }}>
+  const content = <>
+    {dashboard && <button className="secondary dashboard-link" onClick={dashboard}>Go to dashboard</button>}
     <div className="library-toolbar">
       <label>Search by name<input type="search" value={query} onChange={(event) => setQuery(event.currentTarget.value)} /></label>
       <button className="secondary" disabled={busy} onClick={() => restoreFile.current?.click()}>Restore backup</button>
@@ -134,6 +177,7 @@ export function LibraryDialog({ owner, close, open, restore, detailsChanged }: {
     {visible.length === 0 && <p className="tool-help">{!projects ? 'Loading projects…' : query ? 'No projects match this name.' : 'No saved projects yet.'}</p>}
     <ul className="library-projects">
       {visible.map((project) => <li key={project.id}>
+        <ProjectPreview project={project} />
         <div>
           <strong>{project.name}</strong>
           {project.collection && <p className="tool-help">{project.collection}</p>}
@@ -162,6 +206,8 @@ export function LibraryDialog({ owner, close, open, restore, detailsChanged }: {
           </div>}
       </li>)}
     </ul>
-  </Dialog>
+  </>
+  return inline ? <section className="library-full">{content}</section> :
+    <Dialog title="Saved in this browser" close={() => { if (!busy) close() }}>{content}</Dialog>
 }
 

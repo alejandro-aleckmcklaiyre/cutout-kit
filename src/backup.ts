@@ -1,11 +1,12 @@
 import { downloadFile, projectDataUrl, type Project, type ProjectDetails, type ProjectEdit } from './library'
+import { readCrop } from './crop'
 import { defaults, type Edge } from './paper'
 import { paletteKeys, printDefaults, printLabels, type PrintLook, type PrintSettings } from './print'
 
 export async function downloadBackup(project: Project) {
-  const { name, collection, fileName, original, mask, edge, look, grain, settings, printSettings, brushSize } = project
+  const { name, collection, fileName, original, mask, edge, look, grain, settings, printSettings, brushSize, crop } = project
   const data = {
-    format: 'cutout-kit', version: 1, name, collection, fileName, edge, look, grain, settings, printSettings, brushSize,
+    format: 'cutout-kit', version: 1, name, collection, fileName, edge, look, grain, settings, printSettings, brushSize, crop,
     original: await projectDataUrl(original), mask: mask ? await projectDataUrl(mask) : null,
   }
   downloadFile(new Blob([JSON.stringify(data)], { type: 'application/json' }), `${name}.cutout.json`)
@@ -60,6 +61,7 @@ export async function readBackup(file: File): Promise<ProjectEdit & ProjectDetai
     settings: values,
     printSettings,
     brushSize,
+    crop: readCrop(data.crop),
   }
 }
 

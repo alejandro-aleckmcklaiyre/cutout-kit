@@ -3,6 +3,8 @@ import type { Edge, Settings } from './paper'
 import type { PrintLook, PrintSettings } from './print'
 
 export type ProjectEdit = {
+  crop?: import('./crop').Crop
+  thumbnail?: Blob
   original: Blob
   fileName: string
   mask: Blob | null
