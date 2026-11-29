@@ -1,8 +1,8 @@
 import { createRoot } from 'react-dom/client'
 import { ClerkProvider, useClerk, useUser } from '@clerk/react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { CSSProperties, PointerEvent as CanvasPointerEvent } from 'react'
-import { CaretLeft, CaretRight, ArrowCounterClockwise, DownloadSimple, ImageSquare, Scissors, Stack, UploadSimple } from '@phosphor-icons/react'
+import type { PointerEvent as CanvasPointerEvent } from 'react'
+import { CaretLeft, CaretRight, Coffee, Crop as CropIcon, Eraser, Polygon, PaintBrush, SlidersHorizontal, ArrowCounterClockwise, DownloadSimple, ImageSquare, Scissors, Stack, UploadSimple } from '@phosphor-icons/react'
 import { context, defaults, paperLayout, render, type Edge, type Settings } from './paper'
 import { applyMask, drawOutline, makeMask, paintMask, type Brush, type Point } from './mask'
 import { createAutomaticMask } from './autoCutout'
@@ -10,6 +10,7 @@ import { paletteKeys, paletteLabels, printDefaults, printLabels, type Palette, t
 import { AuthDialog, LibraryDialog, SaveDialog } from './LibraryDialogs'
 import { canvasPng, claimGuestExport, currentProfile, downloadFile, guestExports, guestLimit, saveProject,
   sessionKey, type Project, type ProjectDetails, type ProjectEdit } from './library'
+import { tutorialSample } from './tutorialSample'
 import { CropFrame } from './CropFrame'
 import { cropImage, cropRect, cropRatios, imageOffset, repositionImage, type Crop, type CropRatio } from './crop'
 import './style.css'
@@ -26,6 +27,9 @@ const printControls: Record<PrintLook, [PrintSlider, string][]> = {
   risograph: [['risoContrast', 'Contrast']],
   xerox: [['threshold', 'Threshold'], ['grit', 'Grit']],
 }
+const supportUrl = import.meta.env.VITE_BUY_ME_A_COFFEE_URL?.trim()
+const supportLink = /^https:\/\/(?:www\.)?buymeacoffee\.com\/[\w.-]+\/?$/i.test(supportUrl ?? '') ? supportUrl : undefined
+const printSamples: Record<PrintLook, string> = { original: 'original', halftone: 'newsprint', risograph: 'riso', xerox: 'xerox' }
 const printChoices = ['original', 'halftone', 'risograph', 'xerox'] as const
 
 type Source = { canvas: HTMLCanvasElement; preview: HTMLCanvasElement; original: Blob; name: string; transparent: boolean }
@@ -39,6 +43,13 @@ const quickPresets: { name: string; look: PrintLook; edge: Edge; grain: boolean;
   { name: 'Risograph Print', look: 'risograph', edge: 'none', grain: true, sample: 'riso' },
   { name: 'Photocopy', look: 'xerox', edge: 'none', grain: true, sample: 'xerox' },
 ]
+const edgeSamples: Record<Edge, string> = { none: 'bare', cutout: 'clean', torn: 'torn' }
+const maskIcons = { Outline: Polygon, Keep: PaintBrush, Erase: Eraser }
+
+function EffectSample({ style }: { style: string }) {
+  return <span className={`preset-sample preset-sample-${style}`} aria-hidden="true"><i /></span>
+}
+
 const edgeLabels: Record<Edge, string> = { none: 'None', cutout: 'Paper Cutout', torn: 'Torn Paper Edge' }
 type Tool = 'Outline' | Brush
 
@@ -125,20 +136,31 @@ type HostedAuth = {
   signOut: () => Promise<unknown>
 }
 
+const tutorialKey = 'cutout-kit-tutorial-seen'
+const tutorialSteps = [
+  { title: 'Remove the background', text: 'In Tools, click Remove Background to isolate the subject.' },
+  { title: 'Pick a preset', text: 'Try Newsprint Clipping on the left, or pick any other preset.' },
+  { title: 'Make it yours', text: 'Open Adjust in Tools and change a setting, or keep the preset as it is.' },
+  { title: 'Download your asset', text: 'Click Download PNG to get a transparent image for your video editor.' },
+] as const
+
 const originalCrop: Crop = { ratio: 'Original', x: 50, y: 50 }
 
 function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   const [page, setPage] = useState<'home' | 'editor' | 'dashboard'>('home')
   const [zoom, setZoom] = useState(100)
-  const [panelWidth, setPanelWidth] = useState(340)
   const [presetsOpen, setPresetsOpen] = useState(true)
   const [toolsOpen, setToolsOpen] = useState(true)
-  const panelDrag = useRef<{ id: number; x: number; width: number } | null>(null)
-  const editor = useRef<HTMLElement>(null)
   const [crop, setCrop] = useState<Crop>(originalCrop)
   const [draftCrop, setDraftCrop] = useState<Crop>()
   const cropping = draftCrop !== undefined
   const [source, setSource] = useState<Source>()
+  const [tutorialStep, setTutorialStep] = useState<number>()
+  const [tutorialSeen, setTutorialSeen] = useState(() => {
+    try { return localStorage.getItem(tutorialKey) === 'yes' } catch { return false }
+  })
+  const [tutorialComplete, setTutorialComplete] = useState(false)
+  const sampleMask = useRef<{ source: Source; mask: HTMLCanvasElement } | null>(null)
   const [localProfile, setProfile] = useState<Profile | null>(null)
   const profile = hostedAuth ? hostedAuth.profile : localProfile
   const [guestReady, setGuestReady] = useState(false)
@@ -400,6 +422,51 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
     }
   })
 
+  function rememberTutorial() {
+    try { localStorage.setItem(tutorialKey, 'yes') } catch { /* The walkthrough also works without storage. */ }
+    setTutorialSeen(true)
+  }
+
+  function advanceTutorial(step: number) {
+    setTutorialStep((current) => current === step ? step + 1 : current)
+    if (step === 0) setPresetsOpen(true)
+    if (step === 1) setToolsOpen(true)
+  }
+
+  async function startTutorial(useSample: boolean) {
+    if (busy || exporting || saving || cropping) return
+    setTutorialComplete(false)
+    setToolsOpen(true)
+    setPresetsOpen(true)
+    if (useSample || !source) {
+      const id = ++request.current
+      setBusy(true)
+      setError(false)
+      setMessage('')
+      try {
+        const sample = tutorialSample()
+        const original = await canvasPng(sample.image)
+        if (id !== request.current) return
+        const next = makeSource(sample.image, original, 'cutout-kit-sample.png')
+        openEdit(next, null)
+        sampleMask.current = { source: next, mask: sample.mask }
+        setActiveProject(undefined)
+        setTutorialStep(0)
+      } catch {
+        if (id === request.current) {
+          setPage('editor')
+          setError(true)
+          setMessage('The sample could not be opened. You can import your own image.')
+        }
+      } finally {
+        if (id === request.current) setBusy(false)
+      }
+    } else {
+      chooseTool(null)
+      setTutorialStep(hasMask || source.transparent ? 1 : 0)
+    }
+  }
+
   function applyPreset(preset: typeof quickPresets[number]) {
     chooseTool(null)
     setLook(preset.look)
@@ -407,11 +474,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
     setGrain(preset.grain)
     setSettings(defaults)
     setPrintSettings(printDefaults)
-  }
-
-  function resizePanel(width: number) {
-    const limit = Math.min(520, (editor.current?.clientWidth ?? 1200) * 0.40)
-    setPanelWidth(Math.round(Math.max(280, Math.min(limit, width))))
+    if (tutorialStep === 1) advanceTutorial(1)
   }
 
   function startPan(event: CanvasPointerEvent<HTMLDivElement>) {
@@ -509,6 +572,9 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
     setZoom(100)
     setCrop(edit?.crop ?? originalCrop)
     setDraftCrop(undefined)
+    sampleMask.current = null
+    setTutorialStep(undefined)
+    setTutorialComplete(false)
     setSource(nextSource)
     setPage('editor')
   }
@@ -598,7 +664,8 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
     setBusy(true)
     setError(false)
     try {
-      const nextMask = await createAutomaticMask(source.canvas, (phase) => {
+      const sample = sampleMask.current
+      const nextMask = sample?.source === source ? sample.mask : await createAutomaticMask(source.canvas, (phase) => {
         if (id === request.current) {
           setMessage(phase === 'loading' ? 'Loading background removal model…' : 'Processing background removal…')
         }
@@ -607,6 +674,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
       mask.current = nextMask
       setMaskRevision((revision) => revision + 1)
       setMessage('Background removed. Use Keep or Erase to refine the edges.')
+      if (tutorialStep === 0) advanceTutorial(0)
     } catch {
       if (id !== request.current) return
       setError(true)
@@ -652,6 +720,11 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
       }
       downloadFile(blob, `${name}${suffix}.png`)
       setMessage('PNG download ready.')
+      if (tutorialStep === 3) {
+        rememberTutorial()
+        setTutorialStep(undefined)
+        setTutorialComplete(true)
+      }
     } catch {
       setError(true)
       setMessage('The PNG could not be exported. Try again.')
@@ -699,6 +772,8 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
             {sessionReady && <span className="guest-count">{Math.max(0, guestLimit - guestCount)} guest exports left</span>}
             <button className="secondary" disabled={!sessionReady || exporting} onClick={() => hostedAuth ? hostedAuth.signIn() : setDialog('auth')}>Sign in</button>
           </>}
+          {page === 'editor' && <button className="secondary" disabled={busy || exporting || saving || cropping}
+            onClick={() => void startTutorial(false)}>How to use</button>}
           {page === 'editor' && <><button className="secondary" disabled={exporting || saving} onClick={() => input.current?.click()}><UploadSimple size={17} /> Import image</button>
           <button className="primary" disabled={!source || cropping || busy || exporting || !sessionReady} onClick={() => void exportPng()}><DownloadSimple size={18} /> {exporting ? 'Preparing PNG…' : 'Download PNG'}</button></>}
         </div>
@@ -708,6 +783,8 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
           <h1>Make the cut.<br />Make it yours.</h1>
           <p>Turn any photo into a paper cutout, a newsprint clipping, or a two-tone print. Export a transparent PNG for your next video.</p>
           <button className="primary" onClick={() => setPage('editor')}>Start editing <span aria-hidden="true">↗</span></button>
+          <button className="secondary" disabled={busy} onClick={() => void startTutorial(true)}>{tutorialSeen ? 'Replay sample tutorial' : 'Try a sample'}</button>
+          {supportLink && <a className="support-link" href={supportLink} target="_blank" rel="noopener noreferrer"><Coffee size={16} /> Buy me a coffee</a>}
         </div>
         <div className="landing-art" aria-hidden="true">
           <div className="landing-sheet landing-sheet-back" />
@@ -721,16 +798,29 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
           detailsChanged={(id, details) => setActiveProject((project) => project?.id === id ? { ...project, ...details } : project)} /> :
           <p>Sign in to open your saved projects.</p>}
       </main>}
-      {page === 'editor' && <main ref={editor} className={`editor ${presetsOpen ? '' : 'presets-collapsed'} ${toolsOpen ? '' : 'tools-collapsed'}`}
-        style={{ '--tools-width': `${panelWidth}px` } as CSSProperties}>
+      {page === 'editor' && tutorialStep !== undefined && <section className="tutorial-bar" aria-label="Editor walkthrough">
+        <div role="status"><span className="tutorial-count">Step {tutorialStep + 1} of {tutorialSteps.length}</span>
+          <strong>{tutorialSteps[tutorialStep].title}</strong>
+          <span>{tutorialSteps[tutorialStep].text}</span>
+        </div>
+        <div className="tutorial-actions">
+          {tutorialStep === 2 && <button className="secondary" onClick={() => advanceTutorial(2)}>Continue to download</button>}
+          <button className="plain" onClick={() => { rememberTutorial(); setTutorialStep(undefined) }}>Skip tutorial</button>
+        </div>
+      </section>}
+      {page === 'editor' && tutorialComplete && <section className="tutorial-bar" aria-label="Tutorial completed">
+        <div role="status"><strong>Sample workflow complete</strong><span>You can now import your own image.</span></div>
+        <button className="plain" onClick={() => setTutorialComplete(false)}>Dismiss</button>
+      </section>}
+      {page === 'editor' && <main data-tutorial-step={tutorialStep} className={`editor ${presetsOpen ? '' : 'presets-collapsed'} ${toolsOpen ? '' : 'tools-collapsed'}`}>
         <aside className="panel presets-panel" aria-label="Presets">
           <div className="editor-panel-heading">
-            {presetsOpen && <h2>Presets</h2>}
             <button className="panel-collapse" title={presetsOpen ? 'Collapse presets' : 'Expand presets'}
               aria-label={presetsOpen ? 'Collapse presets' : 'Expand presets'} aria-expanded={presetsOpen}
               aria-controls="editor-presets" onClick={() => setPresetsOpen(!presetsOpen)}>
               {presetsOpen ? <CaretLeft /> : <CaretRight />}
             </button>
+            {presetsOpen && <h2>Presets</h2>}
           </div>
           <div id="editor-presets" hidden={!presetsOpen}>
             <div className="preset-gallery">
@@ -739,7 +829,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
                 aria-pressed={look === preset.look && selectedEdge === preset.edge && grain === preset.grain &&
                   settings === defaults && printSettings === printDefaults}
                 onClick={() => applyPreset(preset)}>
-                <span className={`preset-sample preset-sample-${preset.sample}`} aria-hidden="true"><i /></span>
+                <EffectSample style={preset.sample} />
                 <span>{preset.name}</span>
               </button>)}
             </div>
@@ -813,30 +903,6 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
             </div>}
           </div>
         </section>
-        {toolsOpen && <div className="panel-divider" role="separator" tabIndex={0} aria-label="Resize tools panel"
-          aria-orientation="vertical" aria-controls="editor-tools" aria-valuemin={280} aria-valuemax={520} aria-valuenow={panelWidth}
-          onPointerDown={(event) => {
-            if (event.button !== 0 || !event.isPrimary) return
-            const panel = document.getElementById('editor-tools')
-            if (!panel) return
-            event.preventDefault()
-            event.currentTarget.focus()
-            event.currentTarget.setPointerCapture(event.pointerId)
-            panelDrag.current = { id: event.pointerId, x: event.clientX, width: panel.offsetWidth }
-          }}
-          onPointerMove={(event) => {
-            const drag = panelDrag.current
-            if (drag?.id === event.pointerId) resizePanel(drag.width + drag.x - event.clientX)
-          }}
-          onLostPointerCapture={() => { panelDrag.current = null }}
-          onDoubleClick={() => resizePanel(340)}
-          onKeyDown={(event) => {
-            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
-            event.preventDefault()
-            if (event.key === 'Home') resizePanel(280)
-            else if (event.key === 'End') resizePanel(520)
-            else resizePanel(panelWidth + (event.key === 'ArrowLeft' ? 20 : -20))
-          }}><span aria-hidden="true" /></div>}
         <aside id="editor-tools" className="panel" aria-label="Effects and adjustments" tabIndex={toolsOpen ? 0 : -1}>
           <div className="editor-panel-heading">
             {toolsOpen && <h2>Tools</h2>}
@@ -851,7 +917,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
             {!draftCrop ? <button className="secondary" disabled={!source || busy || exporting} onClick={() => {
               chooseTool(null)
               setDraftCrop(crop)
-            }}>Crop</button> : <>
+            }}><CropIcon size={16} aria-hidden="true" /> Crop</button> : <>
               <h2>Crop</h2>
               <label>Aspect ratio
                 <select value={draftCrop.ratio} onChange={(event) => setDraftCrop({ ...originalCrop, ratio: event.currentTarget.value as CropRatio })}>
@@ -884,13 +950,14 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
           <section className="mask-panel" aria-label="Background removal">
             <h2><Scissors size={19} /> Background removal</h2>
             <button className="primary" disabled={!source || busy || exporting} onClick={() => void removeBackground()}>
-              Remove Background
+              <Scissors size={16} aria-hidden="true" /> Remove Background
             </button>
             <div className="mask-tools" style={{ marginTop: 8 }}>
-              {(['Outline', 'Keep', 'Erase'] as const).map((value) => (
-                <button key={value} aria-pressed={tool === value} disabled={!source || busy || exporting || (value === 'Keep' && !hasMask)}
-                  onClick={() => chooseTool(tool === value ? null : value)}>{value}</button>
-              ))}
+              {(['Outline', 'Keep', 'Erase'] as const).map((value) => {
+                const Icon = maskIcons[value]
+                return <button key={value} aria-pressed={tool === value} disabled={!source || busy || exporting || (value === 'Keep' && !hasMask)}
+                  onClick={() => chooseTool(tool === value ? null : value)}><Icon size={15} aria-hidden="true" />{value}</button>
+              })}
             </div>
             {tool === 'Outline' && <>
               <p className="tool-help">Click around the area you want to keep, then apply the outline.</p>
@@ -921,7 +988,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
                 <button key={choice} aria-pressed={look === choice} disabled={!source || busy || tool === 'Outline'} onClick={() => {
                   setLook(choice)
                   setShowOriginal(false)
-                }}>{printLabels[choice]}</button>
+                }}><EffectSample style={printSamples[choice]} /><span>{printLabels[choice]}</span></button>
               ))}
             </div>
           </section>
@@ -933,7 +1000,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
                   stroke.current = null
                   setEdge(choice)
                   setShowOriginal(false)
-                }}>{edgeLabels[choice]}</button>
+                }}><EffectSample style={edgeSamples[choice]} /><span>{edgeLabels[choice]}</span></button>
               ))}
             </div>
             {source && !canUseEdge && <p className="tool-help" id="edge-help">Use Remove Background or apply a mask to enable paper edges.</p>}
@@ -945,12 +1012,12 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
                 setGrain(event.currentTarget.checked)
                 setShowOriginal(false)
               }} />
-              Add grain
+              <EffectSample style="grain" /><span>Add grain</span>
             </label>
           </section>
           <div className="adjust-header">
             <button className="plain" disabled={!hasEffect} aria-expanded={adjust && hasEffect} aria-controls={adjust && hasEffect ? 'adjustments' : undefined} onClick={() => setAdjust(!adjust)}>
-              Adjust <span aria-hidden="true">{adjust && hasEffect ? '−' : '+'}</span>
+              <SlidersHorizontal size={15} aria-hidden="true" /> Adjust <span aria-hidden="true">{adjust && hasEffect ? '−' : '+'}</span>
             </button>
             {hasEffect && adjust && <button className="reset" title="Reset adjustments" aria-label="Reset adjustments" onClick={() => {
               setSettings(defaults)
@@ -958,7 +1025,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
               setShowOriginal(false)
             }}><ArrowCounterClockwise size={16} /></button>}
           </div>
-          {hasEffect && adjust && <div id="adjustments" className="controls">
+          {hasEffect && adjust && <div id="adjustments" className="controls" onChange={() => { if (tutorialStep === 2) advanceTutorial(2) }}>
             {look === 'risograph' && <label>
               <span>Palette</span>
               <select value={printSettings.palette} onChange={(event) => {
