@@ -338,7 +338,25 @@ canvas { display: block; max-width: 100%; max-height: 100%; object-fit: contain;
   .presets-collapsed .presets-panel .editor-panel-heading, .tools-collapsed #editor-tools .editor-panel-heading { padding-inline: 0; }
 }
 
-.tutorial-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin: 10px 22px 0; padding: 10px 13px; border: 1px solid #666f41; border-radius: 9px; background: #252a1b; font-size: 13px; }
+.tutorial-bar {
+  position: fixed;
+  z-index: 10;
+  inset-inline: 0;
+  bottom: max(22px, env(safe-area-inset-bottom));
+  width: min(420px, calc(100% - 28px));
+  margin-inline: auto;
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid #88945b;
+  border-radius: 12px;
+  background: #262b1e;
+  box-shadow: 0 14px 42px #0009;
+  font-size: 13px;
+}
+.tutorial-bar [role=status] { display: grid; gap: 4px; }
+.tutorial-bar [role=status] strong { font-size: 17px; }
+.tutorial-actions { justify-content: flex-end; }
 .tutorial-bar > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 11px; }
 .tutorial-bar [role=status] > span:last-child { color: #d1d2c4; }
 .tutorial-count { color: var(--accent); font-variant-numeric: tabular-nums; }
@@ -346,3 +364,53 @@ canvas { display: block; max-width: 100%; max-height: 100%; object-fit: contain;
 .editor[data-tutorial-step="1"] .preset-gallery,
 .editor[data-tutorial-step="2"] .adjust-header { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
 .tutorial-bar:has(+ .editor[data-tutorial-step="3"]) { border-color: var(--accent); }
+
+.export-review { width: min(820px, calc(100vw - 30px)); }
+.export-body { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; margin-block: 16px; }
+.export-preview { display: grid; min-height: 210px; place-items: center; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.export-preview img { width: 100%; max-height: 48dvh; object-fit: contain; display: block; }
+.export-details dl { display: grid; gap: 8px; font-size: 13px; }
+.export-details dl div { display: flex; justify-content: space-between; gap: 8px; }
+.export-details dd { margin: 0; }
+.export-details dt { color: var(--muted); }
+.export-review footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid var(--line); padding-top: 12px; }
+.export-review footer .primary { margin-inline-start: auto; }
+.work-status { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); }
+.work-status span { font-variant-numeric: tabular-nums; }
+.work-status i { width: 13px; height: 13px; border: 2px solid #737660; border-top-color: var(--accent); border-radius: 50%; animation: work-spin .8s linear infinite; }
+@keyframes work-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .work-status i { animation: none; } }
+.numeric-slider { display: grid; gap: 6px; }
+.numeric-slider > div { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; }
+.number-field { display: inline-flex; align-items: center; gap: 3px; color: var(--muted); }
+.number-field input { width: 60px; padding: 4px 5px; background: #171815; color: #efefe9; border: 1px solid var(--line); border-radius: 5px; }
+.brush-outline { position: absolute; z-index: 2; visibility: hidden; transform: translate(-50%, -50%); pointer-events: none; border: 1px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px #10110f; }
+.zoom-stage.panning .brush-outline, .zoom-stage.can-pan .brush-outline { display: none; }
+.guide-callout { margin: 0 0 8px; padding: 5px 8px; border-radius: 4px; background: #303622; color: var(--accent); font-size: 12px; }
+.app:has(.editor[data-tutorial-step="3"]) [data-guide="export"] { outline: 2px solid var(--accent); outline-offset: 4px; }
+@media (max-width: 560px) { .export-body { grid-template-columns: 1fr; } }
+
+.guide-spotlight {
+  position: fixed;
+  z-index: 9;
+  pointer-events: none;
+  border-radius: 10px;
+  box-shadow: 0 0 0 200vmax #0c100bb0;
+  animation: guide-dim 2.4s ease both;
+}
+.guide-spotlight::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 2px solid var(--accent);
+  border-radius: inherit;
+  animation: guide-pulse .7s ease-out 2;
+}
+@keyframes guide-dim { 0%, 100% { opacity: 0; } 9%, 78% { opacity: 1; } }
+@keyframes guide-pulse {
+  0% { box-shadow: 0 0 0 0 #d9f482bb; }
+  100% { box-shadow: 0 0 0 12px #d9f48200; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .guide-spotlight, .guide-spotlight::after { animation: none; }
+}

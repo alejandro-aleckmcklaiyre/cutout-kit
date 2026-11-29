@@ -10,6 +10,7 @@ import { paletteKeys, paletteLabels, printDefaults, printLabels, type Palette, t
 import { AuthDialog, LibraryDialog, SaveDialog } from './LibraryDialogs'
 import { canvasPng, claimGuestExport, currentProfile, downloadFile, guestExports, guestLimit, saveProject,
   sessionKey, type Project, type ProjectDetails, type ProjectEdit } from './library'
+import { afterPaint, ExportReview, GuideSpotlight, NumericSlider, WorkStatus, type PreparedPng } from './EditorControls'
 import { tutorialSample } from './tutorialSample'
 import { CropFrame } from './CropFrame'
 import { cropImage, cropRect, cropRatios, imageOffset, repositionImage, type Crop, type CropRatio } from './crop'
@@ -34,7 +35,7 @@ const printChoices = ['original', 'halftone', 'risograph', 'xerox'] as const
 
 type Source = { canvas: HTMLCanvasElement; preview: HTMLCanvasElement; original: Blob; name: string; transparent: boolean }
 type Profile = NonNullable<Awaited<ReturnType<typeof currentProfile>>>
-type DialogName = 'auth' | 'limit' | 'library' | 'save'
+type DialogName = 'export' | 'auth' | 'limit' | 'library' | 'save'
 type Background = 'Checkerboard' | 'Light' | 'Dark'
 const quickPresets: { name: string; look: PrintLook; edge: Edge; grain: boolean; sample: string }[] = [
   { name: 'Clean Cutout', look: 'original', edge: 'cutout', grain: false, sample: 'clean' },
@@ -156,6 +157,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   const cropping = draftCrop !== undefined
   const [source, setSource] = useState<Source>()
   const [tutorialStep, setTutorialStep] = useState<number>()
+  const [spotlight, setSpotlight] = useState<{ target: HTMLElement; step: number; replay: number }>()
   const [tutorialSeen, setTutorialSeen] = useState(() => {
     try { return localStorage.getItem(tutorialKey) === 'yes' } catch { return false }
   })
@@ -178,6 +180,13 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   const [background, setBackground] = useState<Background>('Checkerboard')
   const [busy, setBusy] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const [preparedPng, setPreparedPng] = useState<PreparedPng>()
+  const [exportError, setExportError] = useState('')
+  const [exportStarted, setExportStarted] = useState(0)
+  const [previewWork, setPreviewWork] = useState<{ label: string; started: number }>()
+  const [maskWork, setMaskWork] = useState<{ label: string; started: number }>()
+  const exportRequest = useRef(0)
+  const brushOutline = useRef<HTMLSpanElement>(null)
   const [saving, setSaving] = useState(false)
   const saveLock = useRef(false)
   const [message, setMessage] = useState('')
@@ -299,21 +308,32 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
       if (tool === 'Outline') drawOutline(display, outline, source.canvas)
     }
 
-    const frame = requestAnimationFrame(() => {
+    const started = Date.now()
+    const detailNeeded = source.preview !== source.canvas && !tool && !sliderPointer.current
+    const showWork = !original && (visibleEdge !== 'none' || visibleGrain || look !== 'original') && !tool && !sliderPointer.current
+    setPreviewWork(showWork ? { label: 'Applying effects', started } : undefined)
+    let frame: number
+    const paint = () => {
       try {
         renderPreview(false)
+        if (showWork && detailNeeded) setPreviewWork({ label: 'Refining preview', started })
       } catch {
         setError(true)
         setMessage('The preview could not be rendered. Try a smaller image.')
+      } finally {
+        if (!detailNeeded) setPreviewWork(undefined)
       }
-    })
-    const detail = source.preview !== source.canvas && !tool && !sliderPointer.current
+    }
+    frame = requestAnimationFrame(() => { if (showWork) frame = requestAnimationFrame(paint); else paint() })
+    const detail = detailNeeded
       ? window.setTimeout(() => {
           try {
             renderPreview(true)
           } catch {
             setError(true)
             setMessage('The full-resolution preview could not be rendered. The reduced preview is still available.')
+          } finally {
+            setPreviewWork(undefined)
           }
         }, 220)
       : undefined
@@ -436,6 +456,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   async function startTutorial(useSample: boolean) {
     if (busy || exporting || saving || cropping) return
     setTutorialComplete(false)
+    setSpotlight(undefined)
     setToolsOpen(true)
     setPresetsOpen(true)
     if (useSample || !source) {
@@ -516,6 +537,25 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
     chooseTool(null)
   }
 
+  function showBrush(event: CanvasPointerEvent<HTMLCanvasElement>) {
+    const ring = brushOutline.current
+    if (!ring || !source || (tool !== 'Keep' && tool !== 'Erase')) return
+    const canvas = event.currentTarget
+    const point = imagePoint(event, source.canvas, edge)
+    if (point.x < 0 || point.y < 0 || point.x > source.canvas.width || point.y > source.canvas.height) {
+      ring.style.visibility = 'hidden'
+      return
+    }
+    const inset = edge === 'none' ? 0 : paperLayout(source.canvas.width, source.canvas.height, edge).inset
+    const width = fittedRect(canvas).width
+    const diameter = brushSize * width * (source.canvas.width - 2 * inset) / (source.canvas.width ** 2)
+    const bounds = canvas.getBoundingClientRect()
+    ring.style.left = `${event.clientX - bounds.left}px`
+    ring.style.top = `${event.clientY - bounds.top}px`
+    ring.style.width = ring.style.height = `${diameter}px`
+    ring.style.visibility = 'visible'
+  }
+
   function startMark(event: CanvasPointerEvent<HTMLCanvasElement>) {
     if (!source || !tool || busy || exporting || event.button !== 0 || !event.isPrimary) return
     const point = imagePoint(event, source.canvas, tool === 'Outline' ? 'none' : edge)
@@ -538,6 +578,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   }
 
   function moveMark(event: CanvasPointerEvent<HTMLCanvasElement>) {
+    showBrush(event)
     const active = stroke.current
     if (!source || !active || active.pointerId !== event.pointerId || !mask.current) return
     if (!(event.buttons & 1)) {
@@ -632,6 +673,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
 
   async function importImage(file?: File) {
     if (!file) return
+    setMaskWork(undefined)
     const id = ++request.current
     setBusy(true)
     setMessage('')
@@ -660,13 +702,19 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   async function removeBackground() {
     if (!source || busy || exporting) return
     const id = ++request.current
+    const started = Date.now()
     chooseTool(null)
     setBusy(true)
     setError(false)
+    setMessage('')
+    setMaskWork({ label: 'Preparing background removal', started })
     try {
+      await afterPaint()
+      if (id !== request.current) return
       const sample = sampleMask.current
       const nextMask = sample?.source === source ? sample.mask : await createAutomaticMask(source.canvas, (phase) => {
         if (id === request.current) {
+          setMaskWork({ label: phase === 'loading' ? 'Loading background removal model' : 'Removing background', started })
           setMessage(phase === 'loading' ? 'Loading background removal model…' : 'Processing background removal…')
         }
       })
@@ -680,45 +728,65 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
       setError(true)
       setMessage('Background removal failed. Check your connection and try again.')
     } finally {
-      if (id === request.current) setBusy(false)
+      if (id === request.current) {
+        setBusy(false)
+        setMaskWork(undefined)
+      }
     }
   }
 
-  async function exportPng() {
-    if (!source || cropping || busy || exporting || !sessionReady || exportLock.current) return
-    exportLock.current = true
-    setExporting(true)
-    setMessage('')
-    setError(false)
+  async function openExportReview() {
+    if (!source || cropping || busy || exporting || !sessionReady) return
+    const id = ++exportRequest.current
+    setPreparedPng(undefined)
+    setExportError('')
+    setExportStarted(Date.now())
+    setDialog('export')
+    await afterPaint()
+    if (id !== exportRequest.current) return
     try {
-      const session = hostedAuth ? hostedAuth.profile : await currentProfile()
-      if (!session) {
-        const used = await guestExports()
-        setGuestCount(used)
-        if (used >= guestLimit) {
-          setProfile(null)
-          setDialog('limit')
-          return
-        }
-      }
-      const output = document.createElement('canvas')
-      const result = renderOutput(output, applyMask(source.canvas, mask.current), source.canvas,
+      const result = renderOutput(document.createElement('canvas'), applyMask(source.canvas, mask.current), source.canvas,
         edge, settings, grain, crop, { look, settings: printSettings })
       const blob = await canvasPng(result)
-      const name = source.name.replace(/\.[^.]+$/, '') || 'image'
+      if (id !== exportRequest.current) return
+      const base = source.name.replace(/\.[^.]+$/, '') || 'image'
       const printSuffix = look === 'original' ? '' : `-${look}`
       const edgeSuffix = edge === 'cutout' ? '-paper-cutout' : edge === 'torn' ? '-torn-paper-edge' : ''
       const suffix = printSuffix + edgeSuffix || (grain ? '-paper-grain' : hasMask ? '-cutout' : '-original')
+      setPreparedPng({ blob, name: base + suffix, width: result.width, height: result.height })
+    } catch {
+      if (id === exportRequest.current) setExportError('The PNG could not be prepared. Close this review and try again.')
+    }
+  }
+
+  function closeExportReview() {
+    exportRequest.current++
+    setPreparedPng(undefined)
+    setDialog(undefined)
+  }
+
+  async function downloadPreparedPng(name: string) {
+    if (!preparedPng || exportLock.current) return
+    exportLock.current = true
+    setExporting(true)
+    setExportError('')
+    try {
+      const session = hostedAuth ? hostedAuth.profile : await currentProfile()
+      let limitReached = false
       if (!session) {
         const count = await claimGuestExport()
         setGuestCount(count ?? guestLimit)
         if (count === null) {
+          closeExportReview()
           setDialog('limit')
           return
         }
-        if (count === guestLimit) setDialog('limit')
+        limitReached = count === guestLimit
       }
-      downloadFile(blob, `${name}${suffix}.png`)
+      const filename = name.trim().replace(/\.png$/i, '') || preparedPng.name
+      downloadFile(preparedPng.blob, `${filename}.png`)
+      closeExportReview()
+      if (limitReached) setDialog('limit')
       setMessage('PNG download ready.')
       if (tutorialStep === 3) {
         rememberTutorial()
@@ -726,8 +794,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
         setTutorialComplete(true)
       }
     } catch {
-      setError(true)
-      setMessage('The PNG could not be exported. Try again.')
+      setExportError('The PNG could not be downloaded. Try again.')
     } finally {
       exportLock.current = false
       setExporting(false)
@@ -775,7 +842,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
           {page === 'editor' && <button className="secondary" disabled={busy || exporting || saving || cropping}
             onClick={() => void startTutorial(false)}>How to use</button>}
           {page === 'editor' && <><button className="secondary" disabled={exporting || saving} onClick={() => input.current?.click()}><UploadSimple size={17} /> Import image</button>
-          <button className="primary" disabled={!source || cropping || busy || exporting || !sessionReady} onClick={() => void exportPng()}><DownloadSimple size={18} /> {exporting ? 'Preparing PNG…' : 'Download PNG'}</button></>}
+          <button className="primary" disabled={!source || cropping || busy || exporting || !sessionReady} data-guide="export" onClick={() => void openExportReview()}><DownloadSimple size={18} /> {exporting ? 'Preparing PNG…' : 'Download PNG'}</button></>}
         </div>
       </header>
       {page === 'home' && <main className="landing">
@@ -798,17 +865,30 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
           detailsChanged={(id, details) => setActiveProject((project) => project?.id === id ? { ...project, ...details } : project)} /> :
           <p>Sign in to open your saved projects.</p>}
       </main>}
-      {page === 'editor' && tutorialStep !== undefined && <section className="tutorial-bar" aria-label="Editor walkthrough">
+      {page === 'editor' && tutorialStep !== undefined && <section className="tutorial-bar" role="dialog" aria-label="Editor walkthrough">
         <div role="status"><span className="tutorial-count">Step {tutorialStep + 1} of {tutorialSteps.length}</span>
           <strong>{tutorialSteps[tutorialStep].title}</strong>
           <span>{tutorialSteps[tutorialStep].text}</span>
         </div>
         <div className="tutorial-actions">
           {tutorialStep === 2 && <button className="secondary" onClick={() => advanceTutorial(2)}>Continue to download</button>}
-          <button className="plain" onClick={() => { rememberTutorial(); setTutorialStep(undefined) }}>Skip tutorial</button>
+          <button className="secondary" onClick={() => {
+            const selector = tutorialStep === 0 ? '[data-guide=background]' : tutorialStep === 1 ? '.quick-preset' : tutorialStep === 2 ? '.adjust-header button' : '[data-guide=export]'
+            if (tutorialStep === 0 || tutorialStep === 2) setToolsOpen(true)
+            if (tutorialStep === 1) setPresetsOpen(true)
+            requestAnimationFrame(() => {
+              const target = document.querySelector<HTMLElement>(selector)
+              target?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+              target?.focus({ preventScroll: true })
+              if (target) setSpotlight((previous) => ({ target, step: tutorialStep, replay: (previous?.replay ?? 0) + 1 }))
+            })
+          }}>Show me where</button>
+          <button className="secondary" onClick={() => { rememberTutorial(); setTutorialStep(undefined) }}>Skip tutorial</button>
         </div>
       </section>}
-      {page === 'editor' && tutorialComplete && <section className="tutorial-bar" aria-label="Tutorial completed">
+      {page === 'editor' && spotlight && spotlight.step === tutorialStep && !dialog &&
+        <GuideSpotlight key={spotlight.replay} target={spotlight.target} />}
+      {page === 'editor' && tutorialComplete && <section className="tutorial-bar" role="dialog" aria-label="Tutorial completed">
         <div role="status"><strong>Sample workflow complete</strong><span>You can now import your own image.</span></div>
         <button className="plain" onClick={() => setTutorialComplete(false)}>Dismiss</button>
       </section>}
@@ -823,6 +903,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
             {presetsOpen && <h2>Presets</h2>}
           </div>
           <div id="editor-presets" hidden={!presetsOpen}>
+            {tutorialStep === 1 && <p className="guide-callout">Choose a preset</p>}
             <div className="preset-gallery">
               {quickPresets.map((preset) => <button className="quick-preset" key={preset.name}
                 disabled={!source || cropping || busy || exporting}
@@ -870,7 +951,8 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
               aria-label={tool === 'Outline' ? 'Image outline editor' : showOriginal ? 'Original image preview' :
                 look !== 'original' ? printLabels[look] + ' preview' : hasEdge ? edgeLabels[edge] + ' preview' :
                 hasMask ? 'Masked image preview' : grain ? 'Paper Grain preview' : 'Original image preview'}
-              onPointerDown={startMark} onPointerMove={moveMark} onPointerUp={stopMark}
+              onPointerDown={startMark} onPointerMove={moveMark}
+              onPointerEnter={showBrush} onPointerLeave={() => { if (brushOutline.current) brushOutline.current.style.visibility = 'hidden' }} onPointerUp={stopMark}
               onPointerCancel={stopMark} onLostPointerCapture={(event) => {
                 if (!event.buttons) stopMark(event)
               }}
@@ -879,6 +961,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
                 if (event.key === 'Enter') applyOutline()
                 if (event.key === 'Escape') chooseTool(null)
               }} /></div>
+              {(tool === 'Keep' || tool === 'Erase') && <span ref={brushOutline} className="brush-outline" aria-hidden="true" />}
               {draftCrop && <CropFrame width={source.canvas.width} height={source.canvas.height} crop={draftCrop} change={setDraftCrop} />}
               </div> :
               <div className="empty">
@@ -889,6 +972,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
               </div>}
           </div>
           <div className="preview-footer">
+            {(maskWork ?? previewWork) && <WorkStatus {...(maskWork ?? previewWork)!} />}
             <span className="dimensions">{outputFrame ? `${Math.round(outputFrame.width)} × ${Math.round(outputFrame.height)} px` : 'No image loaded'}</span>
             <div className="backgrounds" aria-label="Preview background">
               <span>Background</span>
@@ -949,8 +1033,9 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
           {!cropping && <>
           <section className="mask-panel" aria-label="Background removal">
             <h2><Scissors size={19} /> Background removal</h2>
-            <button className="primary" disabled={!source || busy || exporting} onClick={() => void removeBackground()}>
-              <Scissors size={16} aria-hidden="true" /> Remove Background
+            {tutorialStep === 0 && <p className="guide-callout">Start here</p>}
+            <button data-guide="background" className="primary" disabled={!source || busy || exporting} onClick={() => void removeBackground()}>
+              <Scissors size={16} aria-hidden="true" /> {maskWork ? 'Working…' : 'Remove Background'}
             </button>
             <div className="mask-tools" style={{ marginTop: 8 }}>
               {(['Outline', 'Keep', 'Erase'] as const).map((value) => {
@@ -967,11 +1052,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
               </div>
             </>}
             {(tool === 'Keep' || tool === 'Erase') && <div className="controls mask-controls">
-              <label>
-                <span>Brush size<output>{brushSize} px</output></span>
-                <input type="range" min="2" max={maxBrushSize}
-                  value={brushSize} onChange={(event) => setBrushSize(event.currentTarget.valueAsNumber)} />
-              </label>
+              <NumericSlider label="Brush size" value={brushSize} min={2} max={maxBrushSize} unit="px" change={setBrushSize} />
             </div>}
             {hasMask && tool !== 'Outline' && <button className="clear-mask" disabled={busy || exporting} onClick={() => {
               chooseTool(null)
@@ -1015,6 +1096,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
               <EffectSample style="grain" /><span>Add grain</span>
             </label>
           </section>
+          {tutorialStep === 2 && <p className="guide-callout">Open Adjust to fine-tune</p>}
           <div className="adjust-header">
             <button className="plain" disabled={!hasEffect} aria-expanded={adjust && hasEffect} aria-controls={adjust && hasEffect ? 'adjustments' : undefined} onClick={() => setAdjust(!adjust)}>
               <SlidersHorizontal size={15} aria-hidden="true" /> Adjust <span aria-hidden="true">{adjust && hasEffect ? '−' : '+'}</span>
@@ -1025,36 +1107,35 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
               setShowOriginal(false)
             }}><ArrowCounterClockwise size={16} /></button>}
           </div>
-          {hasEffect && adjust && <div id="adjustments" className="controls" onChange={() => { if (tutorialStep === 2) advanceTutorial(2) }}>
+          {hasEffect && adjust && <div id="adjustments" className="controls">
             {look === 'risograph' && <label>
               <span>Palette</span>
               <select value={printSettings.palette} onChange={(event) => {
                 setPrintSettings({ ...printSettings, palette: event.currentTarget.value as Palette })
+                if (tutorialStep === 2) advanceTutorial(2)
                 setShowOriginal(false)
               }}>
                 {paletteKeys.map((palette) => <option key={palette} value={palette}>{paletteLabels[palette]}</option>)}
               </select>
             </label>}
-            {printControls[look].map(([key, label]) => <label key={key}>
-              <span>{label}<output>{printSettings[key]}%</output></span>
-              <input type="range" min="0" max="100" value={printSettings[key]} onChange={(event) => {
-                setPrintSettings({ ...printSettings, [key]: event.currentTarget.valueAsNumber })
+            {printControls[look].map(([key, label]) => <NumericSlider key={key} label={label} value={printSettings[key]} change={(value) => {
+                setPrintSettings({ ...printSettings, [key]: value })
                 setShowOriginal(false)
-              }} />
-            </label>)}
-            {controls.filter(([key]) => key === 'texture' ? grain : key === 'roughness' ? edge === 'torn' : hasEdge).map(([key, label]) => <label key={key}>
-              <span>{label}<output>{settings[key]}%</output></span>
-              <input type="range" min="0" max="100" value={settings[key]} onChange={(event) => {
-                setSettings({ ...settings, [key]: event.currentTarget.valueAsNumber })
+                if (tutorialStep === 2) advanceTutorial(2)
+              }} />)}
+            {controls.filter(([key]) => key === 'texture' ? grain : key === 'roughness' ? edge === 'torn' : hasEdge).map(([key, label]) => <NumericSlider key={key} label={label} value={settings[key]} change={(value) => {
+                setSettings({ ...settings, [key]: value })
                 setShowOriginal(false)
-              }} />
-            </label>)}
+                if (tutorialStep === 2) advanceTutorial(2)
+              }} />)}
           </div>}
           </>}
           <p className={error ? 'status error' : 'status'} role={error ? 'alert' : 'status'}>{message || (busy ? 'Opening image…' : '')}</p>
           </div>
         </aside>
       </main>}
+      {dialog === 'export' && <ExportReview prepared={preparedPng} started={exportStarted} error={exportError}
+        downloading={exporting} supportLink={supportLink} close={closeExportReview} download={(name) => void downloadPreparedPng(name)} />}
       {dialog === 'limit' && hostedAuth && !profile && <dialog className="library-dialog" open aria-label="Guest export limit">
         <header><h2>Guest export limit reached</h2><button onClick={() => setDialog(undefined)}>Close</button></header>
         <p>Sign in to keep editing this image and download it.</p>
