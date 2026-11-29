@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client'
 import { ClerkProvider, useClerk, useUser } from '@clerk/react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as CanvasPointerEvent } from 'react'
-import { ArrowCounterClockwise, DownloadSimple, ImageSquare, Scissors, Stack, UploadSimple } from '@phosphor-icons/react'
+import { CaretLeft, CaretRight, ArrowCounterClockwise, DownloadSimple, ImageSquare, Scissors, Stack, UploadSimple } from '@phosphor-icons/react'
 import { context, defaults, paperLayout, render, type Edge, type Settings } from './paper'
 import { applyMask, drawOutline, makeMask, paintMask, type Brush, type Point } from './mask'
 import { createAutomaticMask } from './autoCutout'
@@ -32,6 +32,13 @@ type Source = { canvas: HTMLCanvasElement; preview: HTMLCanvasElement; original:
 type Profile = NonNullable<Awaited<ReturnType<typeof currentProfile>>>
 type DialogName = 'auth' | 'limit' | 'library' | 'save'
 type Background = 'Checkerboard' | 'Light' | 'Dark'
+const quickPresets: { name: string; look: PrintLook; edge: Edge; grain: boolean; sample: string }[] = [
+  { name: 'Clean Cutout', look: 'original', edge: 'cutout', grain: false, sample: 'clean' },
+  { name: 'Torn Portrait', look: 'original', edge: 'torn', grain: false, sample: 'torn' },
+  { name: 'Newsprint Clipping', look: 'halftone', edge: 'torn', grain: true, sample: 'newsprint' },
+  { name: 'Risograph Print', look: 'risograph', edge: 'none', grain: true, sample: 'riso' },
+  { name: 'Photocopy', look: 'xerox', edge: 'none', grain: true, sample: 'xerox' },
+]
 const edgeLabels: Record<Edge, string> = { none: 'None', cutout: 'Paper Cutout', torn: 'Torn Paper Edge' }
 type Tool = 'Outline' | Brush
 
@@ -124,6 +131,8 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   const [page, setPage] = useState<'home' | 'editor' | 'dashboard'>('home')
   const [zoom, setZoom] = useState(100)
   const [panelWidth, setPanelWidth] = useState(340)
+  const [presetsOpen, setPresetsOpen] = useState(true)
+  const [toolsOpen, setToolsOpen] = useState(true)
   const panelDrag = useRef<{ id: number; x: number; width: number } | null>(null)
   const editor = useRef<HTMLElement>(null)
   const [crop, setCrop] = useState<Crop>(originalCrop)
@@ -179,6 +188,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
   const hasMask = maskRevision > 0
   const canUseEdge = Boolean(source && (source.transparent || hasMask))
   const edge = canUseEdge ? selectedEdge : 'none'
+  const pendingEdge = source && !canUseEdge && selectedEdge !== 'none' ? selectedEdge : null
   const hasEdge = edge !== 'none'
   const hasEffect = hasEdge || grain || look !== 'original'
   const maxBrushSize = source ? brushLimit(source.canvas) : 60
@@ -390,8 +400,17 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
     }
   })
 
+  function applyPreset(preset: typeof quickPresets[number]) {
+    chooseTool(null)
+    setLook(preset.look)
+    setEdge(preset.edge)
+    setGrain(preset.grain)
+    setSettings(defaults)
+    setPrintSettings(printDefaults)
+  }
+
   function resizePanel(width: number) {
-    const limit = Math.min(520, (editor.current?.clientWidth ?? 1200) * 0.44)
+    const limit = Math.min(520, (editor.current?.clientWidth ?? 1200) * 0.40)
     setPanelWidth(Math.round(Math.max(280, Math.min(limit, width))))
   }
 
@@ -702,7 +721,31 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
           detailsChanged={(id, details) => setActiveProject((project) => project?.id === id ? { ...project, ...details } : project)} /> :
           <p>Sign in to open your saved projects.</p>}
       </main>}
-      {page === 'editor' && <main ref={editor} className="editor" style={{ '--tools-width': `${panelWidth}px` } as CSSProperties}>
+      {page === 'editor' && <main ref={editor} className={`editor ${presetsOpen ? '' : 'presets-collapsed'} ${toolsOpen ? '' : 'tools-collapsed'}`}
+        style={{ '--tools-width': `${panelWidth}px` } as CSSProperties}>
+        <aside className="panel presets-panel" aria-label="Presets">
+          <div className="editor-panel-heading">
+            {presetsOpen && <h2>Presets</h2>}
+            <button className="panel-collapse" title={presetsOpen ? 'Collapse presets' : 'Expand presets'}
+              aria-label={presetsOpen ? 'Collapse presets' : 'Expand presets'} aria-expanded={presetsOpen}
+              aria-controls="editor-presets" onClick={() => setPresetsOpen(!presetsOpen)}>
+              {presetsOpen ? <CaretLeft /> : <CaretRight />}
+            </button>
+          </div>
+          <div id="editor-presets" hidden={!presetsOpen}>
+            <div className="preset-gallery">
+              {quickPresets.map((preset) => <button className="quick-preset" key={preset.name}
+                disabled={!source || cropping || busy || exporting}
+                aria-pressed={look === preset.look && selectedEdge === preset.edge && grain === preset.grain &&
+                  settings === defaults && printSettings === printDefaults}
+                onClick={() => applyPreset(preset)}>
+                <span className={`preset-sample preset-sample-${preset.sample}`} aria-hidden="true"><i /></span>
+                <span>{preset.name}</span>
+              </button>)}
+            </div>
+            {!source && <p className="tool-help preset-help">Import an image to try a preset.</p>}
+          </div>
+        </aside>
         <section className="preview" aria-label="Image preview">
           <div className="toolbar">
             <span className="filename"><ImageSquare size={17} /> <span>{source?.name ?? 'Untitled image'}</span></span>
@@ -764,9 +807,13 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
                   <span className={value.toLowerCase()} />
                 </button>)}
             </div>
+            {pendingEdge && !cropping && <div className="preset-pending" role="status">
+              <span>Remove the background to add {edgeLabels[pendingEdge]}.</span>
+              <button className="secondary" disabled={busy || exporting} onClick={() => void removeBackground()}>Remove Background</button>
+            </div>}
           </div>
         </section>
-        <div className="panel-divider" role="separator" tabIndex={0} aria-label="Resize tools panel"
+        {toolsOpen && <div className="panel-divider" role="separator" tabIndex={0} aria-label="Resize tools panel"
           aria-orientation="vertical" aria-controls="editor-tools" aria-valuemin={280} aria-valuemax={520} aria-valuenow={panelWidth}
           onPointerDown={(event) => {
             if (event.button !== 0 || !event.isPrimary) return
@@ -789,8 +836,17 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
             if (event.key === 'Home') resizePanel(280)
             else if (event.key === 'End') resizePanel(520)
             else resizePanel(panelWidth + (event.key === 'ArrowLeft' ? 20 : -20))
-          }}><span aria-hidden="true" /></div>
-        <aside id="editor-tools" className="panel" aria-label="Effects and adjustments" tabIndex={0}>
+          }}><span aria-hidden="true" /></div>}
+        <aside id="editor-tools" className="panel" aria-label="Effects and adjustments" tabIndex={toolsOpen ? 0 : -1}>
+          <div className="editor-panel-heading">
+            {toolsOpen && <h2>Tools</h2>}
+            <button className="panel-collapse" title={toolsOpen ? 'Collapse tools' : 'Expand tools'}
+              aria-label={toolsOpen ? 'Collapse tools' : 'Expand tools'} aria-expanded={toolsOpen}
+              aria-controls="editor-tools-content" onClick={() => setToolsOpen(!toolsOpen)}>
+              {toolsOpen ? <CaretRight /> : <CaretLeft />}
+            </button>
+          </div>
+          <div id="editor-tools-content" hidden={!toolsOpen}>
           <section className="mask-panel crop-panel">
             {!draftCrop ? <button className="secondary" disabled={!source || busy || exporting} onClick={() => {
               chooseTool(null)
@@ -929,6 +985,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
           </div>}
           </>}
           <p className={error ? 'status error' : 'status'} role={error ? 'alert' : 'status'}>{message || (busy ? 'Opening image…' : '')}</p>
+          </div>
         </aside>
       </main>}
       {dialog === 'limit' && hostedAuth && !profile && <dialog className="library-dialog" open aria-label="Guest export limit">
