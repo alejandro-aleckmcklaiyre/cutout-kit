@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client'
 import { ClerkProvider, useClerk, useUser } from '@clerk/react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PointerEvent as CanvasPointerEvent } from 'react'
-import { CaretLeft, CaretRight, Coffee, Crop as CropIcon, Eraser, Polygon, PaintBrush, SlidersHorizontal, ArrowCounterClockwise, DownloadSimple, ImageSquare, Scissors, Stack, UploadSimple } from '@phosphor-icons/react'
+import { CaretLeft, CaretRight, ChatCircle, Crop as CropIcon, Eraser, Polygon, PaintBrush, SlidersHorizontal, ArrowCounterClockwise, DownloadSimple, ImageSquare, Scissors, Stack, UploadSimple } from '@phosphor-icons/react'
 import { context, defaults, paperLayout, render, type Edge, type Settings } from './paper'
 import { applyMask, drawOutline, makeMask, paintMask, type Brush, type Point } from './mask'
 import { createAutomaticMask } from './autoCutout'
@@ -11,6 +11,7 @@ import { AuthDialog, LibraryDialog, SaveDialog } from './LibraryDialogs'
 import { canvasPng, claimGuestExport, currentProfile, downloadFile, guestExports, guestLimit, saveProject,
   sessionKey, type Project, type ProjectDetails, type ProjectEdit } from './library'
 import { afterPaint, ExportReview, GuideSpotlight, NumericSlider, WorkStatus, type PreparedPng } from './EditorControls'
+import { FeedbackDialog, Landing } from './Landing'
 import { tutorialSample } from './tutorialSample'
 import { CropFrame } from './CropFrame'
 import { cropImage, cropRect, cropRatios, imageOffset, repositionImage, type Crop, type CropRatio } from './crop'
@@ -35,7 +36,7 @@ const printChoices = ['original', 'halftone', 'risograph', 'xerox'] as const
 
 type Source = { canvas: HTMLCanvasElement; preview: HTMLCanvasElement; original: Blob; name: string; transparent: boolean }
 type Profile = NonNullable<Awaited<ReturnType<typeof currentProfile>>>
-type DialogName = 'export' | 'auth' | 'limit' | 'library' | 'save'
+type DialogName = 'feedback' | 'export' | 'auth' | 'limit' | 'library' | 'save'
 type Background = 'Checkerboard' | 'Light' | 'Dark'
 const quickPresets: { name: string; look: PrintLook; edge: Edge; grain: boolean; sample: string }[] = [
   { name: 'Clean Cutout', look: 'original', edge: 'cutout', grain: false, sample: 'clean' },
@@ -839,25 +840,16 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
             {sessionReady && <span className="guest-count">{Math.max(0, guestLimit - guestCount)} guest exports left</span>}
             <button className="secondary" disabled={!sessionReady || exporting} onClick={() => hostedAuth ? hostedAuth.signIn() : setDialog('auth')}>Sign in</button>
           </>}
+          {page === 'editor' && <button className="secondary" onClick={() => setDialog('feedback')}><ChatCircle size={16} aria-hidden="true" /> Feedback</button>}
           {page === 'editor' && <button className="secondary" disabled={busy || exporting || saving || cropping}
             onClick={() => void startTutorial(false)}>How to use</button>}
           {page === 'editor' && <><button className="secondary" disabled={exporting || saving} onClick={() => input.current?.click()}><UploadSimple size={17} /> Import image</button>
           <button className="primary" disabled={!source || cropping || busy || exporting || !sessionReady} data-guide="export" onClick={() => void openExportReview()}><DownloadSimple size={18} /> {exporting ? 'Preparing PNG…' : 'Download PNG'}</button></>}
         </div>
       </header>
-      {page === 'home' && <main className="landing">
-        <div className="landing-copy">
-          <h1>Make the cut.<br />Make it yours.</h1>
-          <p>Turn any photo into a paper cutout, a newsprint clipping, or a two-tone print. Export a transparent PNG for your next video.</p>
-          <button className="primary" onClick={() => setPage('editor')}>Start editing <span aria-hidden="true">↗</span></button>
-          <button className="secondary" disabled={busy} onClick={() => void startTutorial(true)}>{tutorialSeen ? 'Replay sample tutorial' : 'Try a sample'}</button>
-          {supportLink && <a className="support-link" href={supportLink} target="_blank" rel="noopener noreferrer"><Coffee size={16} /> Buy me a coffee</a>}
-        </div>
-        <div className="landing-art" aria-hidden="true">
-          <div className="landing-sheet landing-sheet-back" />
-          <div className="landing-sheet landing-sheet-front"><span /><span /><span /></div>
-        </div>
-      </main>}
+      {page === 'home' && <Landing busy={busy} support={supportLink} start={() => setPage('editor')}
+        sample={() => void startTutorial(true)} sampleLabel={tutorialSeen ? 'Replay sample tutorial' : 'Try a sample'}
+        feedback={() => setDialog('feedback')} />}
       {page === 'dashboard' && <main className="dashboard">
         <div className="dashboard-heading"><div><h1>Project library</h1><p>Saved in this browser</p></div>
           <button className="primary" onClick={() => setPage('editor')}>Back to editor</button></div>
@@ -1134,6 +1126,7 @@ function App({ hostedAuth }: { hostedAuth?: HostedAuth }) {
           </div>
         </aside>
       </main>}
+      {dialog === 'feedback' && <FeedbackDialog close={() => setDialog(undefined)} />}
       {dialog === 'export' && <ExportReview prepared={preparedPng} started={exportStarted} error={exportError}
         downloading={exporting} supportLink={supportLink} close={closeExportReview} download={(name) => void downloadPreparedPng(name)} />}
       {dialog === 'limit' && hostedAuth && !profile && <dialog className="library-dialog" open aria-label="Guest export limit">

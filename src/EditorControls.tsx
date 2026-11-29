@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { SupportButton } from './Landing'
 
 export type PreparedPng = { blob: Blob; name: string; width: number; height: number }
 export function afterPaint() {
@@ -65,7 +66,7 @@ export function ExportReview({ prepared, started, error, downloading, supportLin
       </div>
     </div>
     <footer>
-      {supportLink && <a className="support-link" href={supportLink} target="_blank" rel="noopener noreferrer">Buy me a coffee</a>}
+      {supportLink && <SupportButton href={supportLink} />}
       <button className="primary" disabled={!prepared || downloading} onClick={() => download(name ?? prepared?.name ?? 'image')}>
         {downloading ? 'Downloading…' : 'Download PNG'}
       </button>
