@@ -277,3 +277,13 @@ canvas { display: block; max-width: 100%; max-height: 100%; object-fit: contain;
 @media (min-width: 761px) and (max-width: 899px) {
   .editor { grid-template-columns: minmax(0, 1fr); }
 }
+
+.folder-section { margin-top: 16px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; }
+.folder-heading, .folder-form, .folder-list { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.folder-heading { justify-content: space-between; margin-bottom: 10px; }
+.folder-heading h3 { margin: 0; }
+.folder-form { align-items: end; margin-bottom: 10px; }
+.folder-form label { display: grid; gap: 5px; }
+.folder-list button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.folder-list button[aria-pressed=true] { border-color: #7d9147; color: var(--accent); }
+.folder-list button span { color: var(--muted); font-size: 11px; }

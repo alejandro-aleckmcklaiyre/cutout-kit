@@ -1,7 +1,7 @@
 import { liveQuery } from 'dexie'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { downloadBackup, readBackup } from './backup'
-import { listProjects, renameProject, signIn, type Project, type ProjectDetails, type ProjectEdit } from './library'
+import { createFolder, listFolders, listProjects, renameProject, signIn, type Project, type ProjectDetails, type ProjectEdit } from './library'
 
 function Dialog({ title, close, children, className = '' }: { title: string; close: () => void; children: ReactNode; className?: string }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -49,10 +49,13 @@ export function AuthDialog({ limited, close, complete }: {
   </Dialog>
 }
 
-function DetailsFields({ details }: { details: ProjectDetails }) {
+function DetailsFields({ details, collections }: { details: ProjectDetails; collections: string[] }) {
   return <>
     <label>Asset name<input name="name" required maxLength={120} defaultValue={details.name} /></label>
-    <label>Collection (optional)<input name="collection" maxLength={80} defaultValue={details.collection} /></label>
+    <label>Collection folder (optional)
+      <input name="collection" maxLength={80} defaultValue={details.collection} list="edit-project-folders" />
+      <datalist id="edit-project-folders">{collections.map((name) => <option key={name} value={name} />)}</datalist>
+    </label>
   </>
 }
 
@@ -71,10 +74,11 @@ export function SaveDialog({ details, close, save, owner, copy }: {
   const [message, setMessage] = useState('')
   const [projects, setProjects] = useState<Project[]>([])
   const [collection, setCollection] = useState(details.collection)
-  const collections = [...new Set(projects.map((project) => project.collection).filter(Boolean))]
+  const [folders, setFolders] = useState<string[]>([])
+  const collections = collectionNames(projects, folders)
   useEffect(() => {
-    const subscription = liveQuery(() => listProjects(owner)).subscribe({
-      next: setProjects,
+    const subscription = liveQuery(() => readLibrary(owner)).subscribe({
+      next: ({ projects, folders }) => { setProjects(projects); setFolders(folders) },
       error: () => setMessage('Recent projects could not be loaded. You can still save this project.'),
     })
     return () => subscription.unsubscribe()
@@ -91,11 +95,15 @@ export function SaveDialog({ details, close, save, owner, copy }: {
     }}>
       <div className="save-project-fields">
         <label>Asset name<input name="name" required maxLength={120} defaultValue={details.name} /></label>
-        <label><span>Collection <span className="optional-label">Optional</span></span>
+        <label><span>Collection folder <span className="optional-label">Optional</span></span>
           <input name="collection" maxLength={80} value={collection} onChange={(event) => setCollection(event.currentTarget.value)} list="project-collections" />
           <datalist id="project-collections">{collections.map((name) => <option key={name} value={name} />)}</datalist>
         </label>
       </div>
+      {collections.length > 0 && <div className="folder-list" aria-label="Choose collection folder">
+        {collections.map((name) => <button className="secondary" key={name} type="button" aria-pressed={collection === name}
+          onClick={() => setCollection(name)}>{name}</button>)}
+      </div>}
       {projects.length > 0 && <section className="save-recents" aria-label="Recent projects">
         <h3>Recently edited</h3>
         <ul>{projects.slice(0, 5).map((project) => <li key={project.id}>
@@ -125,6 +133,16 @@ function ProjectPreview({ project }: { project: Project }) {
   return <div className="project-preview checkerboard">{url && <img src={url} alt="" loading="lazy" />}</div>
 }
 
+async function readLibrary(owner: string) {
+  const [projects, folders] = await Promise.all([listProjects(owner), listFolders(owner)])
+  return { projects, folders: folders.map(({ name }) => name) }
+}
+
+function collectionNames(projects: Project[], folders: string[]) {
+  return [...new Set([...folders, ...projects.map((project) => project.collection).filter(Boolean)])]
+    .sort((a, b) => a.localeCompare(b))
+}
+
 export function LibraryDialog({ owner, close, open, restore, detailsChanged, inline, dashboard }: {
   inline?: boolean; dashboard?: () => void;
   owner: string; close: () => void; open: (project: Project) => Promise<void>;
@@ -132,19 +150,24 @@ export function LibraryDialog({ owner, close, open, restore, detailsChanged, inl
   detailsChanged: (id: string, details: ProjectDetails) => void
 }) {
   const [projects, setProjects] = useState<Project[]>()
+  const [folders, setFolders] = useState<string[]>([])
+  const [activeFolder, setActiveFolder] = useState<string>()
+  const [newFolder, setNewFolder] = useState(false)
   const [query, setQuery] = useState('')
   const [editing, setEditing] = useState<string>()
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState({ text: '', error: false })
   const restoreFile = useRef<HTMLInputElement>(null)
   useEffect(() => {
-    const subscription = liveQuery(() => listProjects(owner)).subscribe({
-      next: setProjects,
+    const subscription = liveQuery(() => readLibrary(owner)).subscribe({
+      next: ({ projects, folders }) => { setProjects(projects); setFolders(folders) },
       error: () => setNotice({ text: 'The library could not be loaded.', error: true }),
     })
     return () => subscription.unsubscribe()
   }, [owner])
-  const visible = (projects ?? []).filter((project) => project.name.toLowerCase().includes(query.trim().toLowerCase()))
+  const collections = collectionNames(projects ?? [], folders)
+  const visible = (projects ?? []).filter((project) => (activeFolder === undefined || project.collection === activeFolder) &&
+    project.name.toLowerCase().includes(query.trim().toLowerCase()))
 
   async function perform(action: () => Promise<void>, success = '') {
     if (busy) return
@@ -162,6 +185,28 @@ export function LibraryDialog({ owner, close, open, restore, detailsChanged, inl
 
   const content = <>
     {dashboard && <button className="secondary dashboard-link" onClick={dashboard}>Go to dashboard</button>}
+    <section className="folder-section" aria-label="Collection folders">
+      <div className="folder-heading"><h3>Collection folders</h3>
+        <button className="secondary" disabled={busy} onClick={() => setNewFolder(!newFolder)}>{newFolder ? 'Cancel' : 'New folder'}</button>
+      </div>
+      {newFolder && <form className="folder-form" onSubmit={(event) => {
+        event.preventDefault()
+        const name = String(new FormData(event.currentTarget).get('folder') ?? '')
+        void perform(async () => {
+          setActiveFolder(await createFolder(owner, name))
+          setQuery('')
+          setNewFolder(false)
+        }, 'Folder created.')
+      }}>
+        <label>Folder name<input name="folder" required maxLength={80} /></label>
+        <button className="primary" disabled={busy}>Create folder</button>
+      </form>}
+      <div className="folder-list">
+        <button className="secondary" aria-pressed={activeFolder === undefined} onClick={() => setActiveFolder(undefined)}>All projects</button>
+        {collections.map((name) => <button key={name} className="secondary" aria-pressed={activeFolder === name}
+          onClick={() => setActiveFolder(name)}>{name}<span>{(projects ?? []).filter((project) => project.collection === name).length}</span></button>)}
+      </div>
+    </section>
     <div className="library-toolbar">
       <label>Search by name<input type="search" value={query} onChange={(event) => setQuery(event.currentTarget.value)} /></label>
       <button className="secondary" disabled={busy} onClick={() => restoreFile.current?.click()}>Restore backup</button>
@@ -173,8 +218,8 @@ export function LibraryDialog({ owner, close, open, restore, detailsChanged, inl
         }} />
     </div>
     {notice.text && <p className={notice.error ? 'status error' : 'status'} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}
-    <h3>Recently edited</h3>
-    {visible.length === 0 && <p className="tool-help">{!projects ? 'Loading projects…' : query ? 'No projects match this name.' : 'No saved projects yet.'}</p>}
+    <h3>{activeFolder ?? 'Recently edited'}</h3>
+    {visible.length === 0 && <p className="tool-help">{!projects ? 'Loading projects…' : query ? 'No projects match this name.' : activeFolder ? 'This folder has no projects yet.' : 'No saved projects yet.'}</p>}
     <ul className="library-projects">
       {visible.map((project) => <li key={project.id}>
         <ProjectPreview project={project} />
@@ -193,7 +238,7 @@ export function LibraryDialog({ owner, close, open, restore, detailsChanged, inl
               setEditing(undefined)
             }, 'Project details saved.')
           }}>
-            <DetailsFields details={project} />
+            <DetailsFields details={project} collections={collections} />
             <div className="library-buttons">
               <button className="primary" disabled={busy}>Save details</button>
               <button className="secondary" type="button" onClick={() => setEditing(undefined)}>Cancel</button>

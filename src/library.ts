@@ -18,12 +18,15 @@ export type ProjectEdit = {
 export type ProjectDetails = { name: string; collection: string }
 export type Project = ProjectEdit & ProjectDetails & { id: string; owner: string; updatedAt: number }
 type Profile = { id: string; email: string; salt: Uint8Array; verifier: Uint8Array }
+type Folder = { owner: string; name: string }
 type Counter = { id: string; value: number }
 
 export const guestLimit = 10
 export const sessionKey = 'cutout-kit-profile'
 const db = new Dexie('cutout-kit')
 db.version(1).stores({ profiles: 'id,&email', projects: 'id,[owner+updatedAt]', counters: 'id' })
+db.version(2).stores({ folders: '[owner+name],owner' })
+const folders: Table<Folder, [string, string]> = db.table('folders')
 const profiles: Table<Profile, string> = db.table('profiles')
 const projects: Table<Project, string> = db.table('projects')
 const counters: Table<Counter, string> = db.table('counters')
@@ -73,24 +76,37 @@ export async function claimGuestExport() {
   })
 }
 
+export function listFolders(owner: string) {
+  return folders.where('owner').equals(owner).toArray()
+}
+
+export async function createFolder(owner: string, rawName: string) {
+  const name = rawName.trim()
+  if (!name || name.length > 80) throw new Error('Enter a folder name of up to 80 characters.')
+  await folders.put({ owner, name })
+  return name
+}
+
 export function listProjects(owner: string) {
   return projects.where('[owner+updatedAt]').between([owner, Dexie.minKey], [owner, Dexie.maxKey], true, true)
     .reverse().toArray()
 }
 
 export async function saveProject(owner: string, details: ProjectDetails, edit: ProjectEdit, id: string = crypto.randomUUID()) {
-  return db.transaction('rw', projects, async () => {
+  return db.transaction('rw', [projects, folders], async () => {
     const existing = await projects.get(id)
     if (existing && existing.owner !== owner) throw new Error('This project belongs to another profile.')
     const project = { ...edit, ...details, id, owner, updatedAt: Date.now() }
+    if (details.collection) await folders.put({ owner, name: details.collection })
     await projects.put(project)
     return project
   })
 }
 
 export async function renameProject(owner: string, id: string, details: ProjectDetails) {
-  await db.transaction('rw', projects, async () => {
+  await db.transaction('rw', [projects, folders], async () => {
     if ((await projects.get(id))?.owner !== owner) throw new Error('This project is unavailable.')
+    if (details.collection) await folders.put({ owner, name: details.collection })
     await projects.update(id, { ...details, updatedAt: Date.now() })
   })
 }
